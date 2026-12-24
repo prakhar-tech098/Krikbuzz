@@ -3,19 +3,36 @@ import { CheckCircle2, Loader2, Lock, Target } from 'lucide-react';
 import { errorMessage, predictionApi } from '../services/api.js';
 
 const BUCKETS = ['0-5', '6-10', '11+'];
-const OVERS_PER_INNINGS = 20;
+const FINISHED = ['COMPLETED', 'ABANDONED', 'NO_RESULT'];
 
-/** The next over whose first delivery has not been bowled yet (the only one that can be predicted). */
-function openTarget(lastBall, scoreboard) {
-  const inningsOver = scoreboard && (scoreboard.wickets >= 10 || scoreboard.legalBalls >= 120);
-  if (!lastBall) return { innings: scoreboard?.innings ?? 1, over: 0 };
-  if (inningsOver && scoreboard.innings === lastBall.innings) return { innings: lastBall.innings + 1, over: 0 };
-  return { innings: lastBall.innings, over: lastBall.over + 1 };
+/** The next over whose first delivery has not been bowled yet, or why predictions are closed. */
+function openTarget(match, lastBall) {
+  if (!match) return null;
+  if (FINISHED.includes(match.status)) return { closed: 'The match is over. Predictions are closed.' };
+
+  let innings;
+  let over = 0;
+  if (match.status === 'UPCOMING') {
+    innings = 1;
+  } else if (match.status === 'INNINGS_BREAK') {
+    innings = (match.currentInnings ?? 0) + 1;
+  } else {
+    innings = match.currentInnings;
+    over = lastBall && lastBall.innings === innings ? lastBall.over + 1 : 0;
+  }
+
+  if (match.inningsLimit != null && innings > match.inningsLimit) {
+    return { closed: 'No more innings to predict.' };
+  }
+  if (match.oversPerInnings != null && over >= match.oversPerInnings) {
+    return { closed: 'No more overs to predict in this innings.' };
+  }
+  return { innings, over };
 }
 
 const overLabel = (over) => `Over ${over + 1}`;
 
-export default function PredictionPanel({ lastBall, scoreboard, overTick }) {
+export default function PredictionPanel({ match, lastBall, overTick }) {
   const [predictions, setPredictions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -47,27 +64,33 @@ export default function PredictionPanel({ lastBall, scoreboard, overTick }) {
     return () => clearTimeout(refreshTimer.current);
   }, [overTick, load]);
 
-  const target = openTarget(lastBall, scoreboard);
-  const targetClosed = target.over >= OVERS_PER_INNINGS;
-  const existing = predictions.find((p) => p.innings === target.innings && p.over === target.over);
+  const target = openTarget(match, lastBall);
+  const closedReason = target?.closed;
+  const targetInnings = target?.innings;
+  const targetOver = target?.over;
+  const existing =
+    targetInnings != null
+      ? predictions.find((p) => p.innings === targetInnings && p.over === targetOver)
+      : null;
 
-  const inProgress = lastBall
-    ? predictions.find((p) => p.innings === lastBall.innings && p.over === lastBall.over && p.status === 'PENDING')
-    : null;
+  const inProgress =
+    match?.status === 'LIVE' && lastBall
+      ? predictions.find((p) => p.innings === lastBall.innings && p.over === lastBall.over && p.status === 'PENDING')
+      : null;
 
   // Drop a stale selection when the open over changes.
   useEffect(() => {
     setSelected(null);
     setFeedback(null);
-  }, [target.innings, target.over]);
+  }, [targetInnings, targetOver]);
 
   async function submit() {
-    if (!selected) return;
+    if (!selected || targetInnings == null) return;
     setSubmitting(true);
     setFeedback(null);
     try {
-      await predictionApi.create(target.innings, target.over, selected);
-      setFeedback({ type: 'ok', text: `Prediction locked in for ${overLabel(target.over)}.` });
+      await predictionApi.create(targetInnings, targetOver, selected);
+      setFeedback({ type: 'ok', text: `Prediction locked in for ${overLabel(targetOver)}.` });
       await load();
     } catch (err) {
       setFeedback({ type: 'error', text: errorMessage(err, 'Could not submit your prediction.') });
@@ -90,8 +113,12 @@ export default function PredictionPanel({ lastBall, scoreboard, overTick }) {
         </p>
       )}
 
-      {targetClosed ? (
-        <p className="text-sm text-slate-400">No more overs to predict in this innings.</p>
+      {!match ? (
+        <p className="flex items-center gap-2 text-sm text-slate-400">
+          <Loader2 className="animate-spin" size={16} aria-hidden="true" /> Loading match…
+        </p>
+      ) : closedReason ? (
+        <p className="text-sm text-slate-400">{closedReason}</p>
       ) : existing ? (
         <div className="rounded-xl border border-live/30 bg-live/10 p-3 text-sm">
           <p className="flex items-center gap-2 font-medium text-live">
@@ -104,8 +131,8 @@ export default function PredictionPanel({ lastBall, scoreboard, overTick }) {
       ) : (
         <>
           <p className="mb-3 text-sm text-slate-300">
-            How many runs (including extras) in <b className="text-white">{overLabel(target.over)}</b> of innings{' '}
-            {target.innings}?
+            How many runs (including extras) in <b className="text-white">{overLabel(targetOver)}</b> of innings{' '}
+            {targetInnings}?
           </p>
 
           <div role="radiogroup" aria-label="Runs bucket" className="grid grid-cols-3 gap-2">

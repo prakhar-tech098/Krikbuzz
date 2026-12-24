@@ -5,32 +5,30 @@ import { applyBallToScorecard } from '../utils/scorecard.js';
 const RECONCILE_MS = 60000;
 
 /**
- * Scorecard state for the Scorecard tab.
- * - REST gives the initial snapshot (and recovery after reconnects / innings changes).
- * - Live balls from the existing WebSocket buffer are applied incrementally, de-duplicated by seq.
- * - `selected === null` means "follow the latest innings".
+ * - `latest`: scorecard of the newest innings; REST snapshot, then live balls from the WebSocket buffer
+ *   applied incrementally (de-duplicated by seq). Re-fetched on reconnect, innings change and match-state events.
+ * - `viewed`: what the tables show: `latest`, or an earlier innings picked in the selector (static, completed).
  */
-export function useScorecard(matchId, balls, socketStatus) {
-  const [selected, setSelected] = useState(null);
-  const [scorecard, setScorecard] = useState(null);
+export function useScorecard(matchId, balls, socketStatus, stateTick) {
+  const [latest, setLatest] = useState(null);
+  const [selected, setSelected] = useState(null); // null = follow the latest innings
+  const [archive, setArchive] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [archiveLoading, setArchiveLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  const selectedRef = useRef(null);
   const requestRef = useRef(0);
   const refetchingRef = useRef(false);
   const previousStatusRef = useRef(socketStatus);
 
-  selectedRef.current = selected;
-
-  const load = useCallback(
+  const loadLatest = useCallback(
     async ({ silent = false } = {}) => {
       const requestId = ++requestRef.current;
       if (!silent) setLoading(true);
       try {
-        const { data } = await matchApi.getScorecard(selectedRef.current ?? undefined, matchId);
+        const { data } = await matchApi.getScorecard(undefined, matchId);
         if (requestId === requestRef.current) {
-          setScorecard(data);
+          setLatest(data);
           setError(null);
         }
       } catch (err) {
@@ -43,57 +41,103 @@ export function useScorecard(matchId, balls, socketStatus) {
     [matchId],
   );
 
-  // Initial load and whenever the viewed innings changes.
   useEffect(() => {
-    load();
-  }, [selected, load]);
+    loadLatest();
+  }, [loadLatest]);
 
-  // Apply live balls (only while following the latest innings).
+  // An earlier innings chosen in the selector.
   useEffect(() => {
-    if (!scorecard || selected !== null) return;
+    if (selected === null) {
+      setArchive(null);
+      return undefined;
+    }
+    let cancelled = false;
+    setArchiveLoading(true);
+    matchApi
+      .getScorecard(selected, matchId)
+      .then(({ data }) => {
+        if (!cancelled) setArchive(data);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err, 'Could not load that innings.'));
+      })
+      .finally(() => {
+        if (!cancelled) setArchiveLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected, matchId]);
 
-    const pending = balls.filter((b) => b.seq > scorecard.lastSeq);
-    if (pending.length === 0) return;
+  // Apply live balls to the latest innings.
+  useEffect(() => {
+    if (!latest) return;
 
-    const needsRefetch = () => {
+    const refetch = () => {
       if (!refetchingRef.current) {
         refetchingRef.current = true;
-        load({ silent: true });
+        loadLatest({ silent: true });
       }
     };
 
-    // A hole between the snapshot and the buffered balls, or a new innings: take a fresh snapshot.
-    if (pending[0].seq > scorecard.lastSeq + 1) return needsRefetch();
+    const pending = balls.filter((b) => b.seq > latest.lastSeq);
+    if (pending.length === 0) return;
 
-    let next = scorecard;
+    // No innings yet (toss pending), a hole in the stream, or a new innings: take a fresh snapshot.
+    if (latest.innings === 0 || pending[0].seq > latest.lastSeq + 1) {
+      refetch();
+      return;
+    }
+
+    let next = latest;
     for (const ball of pending) {
-      if (ball.innings !== next.innings) return needsRefetch();
+      if (ball.innings !== next.innings) {
+        refetch();
+        return;
+      }
       next = applyBallToScorecard(next, ball, balls);
     }
-    setScorecard(next);
-  }, [balls, scorecard, selected, load]);
+    setLatest(next);
+  }, [balls, latest, loadLatest]);
 
-  // Reconnect recovery: once the socket is live again, reconcile with the server.
+  // Lifecycle events (innings start/break, completion, declaration, result) -> authoritative snapshot.
+  useEffect(() => {
+    if (stateTick > 0) loadLatest({ silent: true });
+  }, [stateTick, loadLatest]);
+
+  // Reconnect recovery.
   useEffect(() => {
     if (previousStatusRef.current !== 'live' && socketStatus === 'live') {
-      load({ silent: true });
+      loadLatest({ silent: true });
     }
     previousStatusRef.current = socketStatus;
-  }, [socketStatus, load]);
+  }, [socketStatus, loadLatest]);
 
   // Slow safety-net reconcile.
   useEffect(() => {
-    const interval = setInterval(() => load({ silent: true }), RECONCILE_MS);
+    const interval = setInterval(() => loadLatest({ silent: true }), RECONCILE_MS);
     return () => clearInterval(interval);
-  }, [load]);
+  }, [loadLatest]);
 
   const selectInnings = useCallback(
     (innings) => {
-      const latest = scorecard?.latestInnings;
-      setSelected(innings === latest ? null : innings);
+      setSelected(innings === latest?.innings ? null : innings);
     },
-    [scorecard?.latestInnings],
+    [latest?.innings],
   );
 
-  return { scorecard, loading, error, selectInnings, reload: load };
+  // After an admin reset the innings the user was viewing may no longer exist.
+  useEffect(() => {
+    if (selected !== null && latest && selected > latest.latestInnings) setSelected(null);
+  }, [latest, selected]);
+
+  return {
+    latest,
+    viewed: selected === null ? latest : archive,
+    selected,
+    selectInnings,
+    loading,
+    viewedLoading: selected !== null && archiveLoading,
+    error,
+  };
 }

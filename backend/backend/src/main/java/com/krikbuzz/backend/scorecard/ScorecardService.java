@@ -4,14 +4,20 @@ import com.krikbuzz.backend.ball.Ball;
 import com.krikbuzz.backend.ball.BallRepository;
 import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
+import com.krikbuzz.backend.match.Innings;
+import com.krikbuzz.backend.match.InningsRepository;
+import com.krikbuzz.backend.match.MatchFormat;
+import com.krikbuzz.backend.match.MatchLifecycleService;
+import com.krikbuzz.backend.repository.MatchRepository;
 import com.krikbuzz.backend.scorecard.ScorecardResponse.BatterLine;
 import com.krikbuzz.backend.scorecard.ScorecardResponse.BowlerLine;
 import com.krikbuzz.backend.scorecard.ScorecardResponse.ExtrasBreakdown;
 import com.krikbuzz.backend.scorecard.ScorecardResponse.FallOfWicket;
 import com.krikbuzz.backend.scorecard.ScorecardResponse.InningsSummary;
-import com.krikbuzz.backend.service.MatchService;
 import com.krikbuzz.backend.simulator.BallGenerator;
 import com.krikbuzz.backend.simulator.BallGenerator.InningsState;
+import com.krikbuzz.backend.simulator.TeamRosters;
+import com.krikbuzz.backend.simulator.TeamRosters.Squad;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -27,16 +33,14 @@ import java.util.Map;
 
 /**
  * Builds a full scorecard purely from the stored deliveries of one innings, inside a single
- * repeatable-read snapshot so every number is consistent.
+ * repeatable-read snapshot.
  *
- * Rules: wides are not balls faced; no-balls and wides are not legal deliveries; byes and leg-byes are
+ * Rules: wides are not balls faced; wides and no-balls are not legal deliveries; byes and leg-byes are
  * legal, count to the team total but not against the bowler; run outs are not credited to the bowler;
  * a maiden is a complete over of 6 legal balls by one bowler with no bat runs, wides or no-balls.
  */
 @Service
 public class ScorecardService {
-
-    private static final int MAX_INNINGS_TABS = 8;
 
     private static final class BatterAgg {
         int runs;
@@ -68,42 +72,59 @@ public class ScorecardService {
         }
     }
 
-    private final MatchService matchService;
+    private final MatchRepository matchRepository;
     private final BallRepository ballRepository;
-    private final InningsSummaryRepository summaryRepository;
+    private final InningsRepository inningsRepository;
     private final BallGenerator generator;
+    private final TeamRosters rosters;
     private final TransactionTemplate snapshotTx;
 
-    public ScorecardService(MatchService matchService,
+    public ScorecardService(MatchRepository matchRepository,
                             BallRepository ballRepository,
-                            InningsSummaryRepository summaryRepository,
+                            InningsRepository inningsRepository,
                             BallGenerator generator,
+                            TeamRosters rosters,
                             PlatformTransactionManager transactionManager) {
-        this.matchService = matchService;
+        this.matchRepository = matchRepository;
         this.ballRepository = ballRepository;
-        this.summaryRepository = summaryRepository;
+        this.inningsRepository = inningsRepository;
         this.generator = generator;
+        this.rosters = rosters;
         this.snapshotTx = new TransactionTemplate(transactionManager);
         this.snapshotTx.setReadOnly(true);
         this.snapshotTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
-    /** @param inningsParam innings to show, or null for the latest */
+    /** @param inningsParam innings number to show, or null for the latest innings that exists */
     public ScorecardResponse getScorecard(String matchId, Integer inningsParam) {
-        Match match = matchService.getMatchById(matchId);
-        return snapshotTx.execute(status -> build(match, matchId, inningsParam));
+        return snapshotTx.execute(status -> build(matchId, inningsParam));
     }
 
-    private ScorecardResponse build(Match match, String matchId, Integer inningsParam) {
-        Integer latest = ballRepository.findMaxInnings(matchId);
-        int latestInnings = latest == null ? 1 : latest;
-        int innings = inningsParam == null ? latestInnings : inningsParam;
-        if (innings < 1 || innings > latestInnings) {
-            throw new ResourceNotFoundException("Innings not found: " + innings);
+    private ScorecardResponse build(String matchId, Integer inningsParam) {
+        Match match = matchRepository.findById(matchId)
+                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
+        MatchFormat format = MatchLifecycleService.formatOf(match);
+        List<Innings> allInnings = inningsRepository.findByMatchIdOrderByInningsNumberAsc(matchId);
+        long lastSeq = ballRepository.findMaxSeq(matchId);
+        List<InningsSummary> inningsList = allInnings.stream().map(ScorecardService::summary).toList();
+
+        if (allInnings.isEmpty()) {
+            if (inningsParam != null) {
+                throw new ResourceNotFoundException("Innings not found: " + inningsParam);
+            }
+            return new ScorecardResponse(matchId, match.getStatus(), 0, 0, null, null, 0, 0, "0.0",
+                    rate(0, 0, 6), 0, 0, false, false, null, null, format.oversPerInnings(), lastSeq,
+                    null, null, new ExtrasBreakdown(0, 0, 0, 0, 0), List.of(), List.of(), List.of(), inningsList);
         }
 
-        List<Ball> balls = ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, innings);
-        long lastSeq = ballRepository.findMaxSeq(matchId);
+        int latestInnings = allInnings.get(allInnings.size() - 1).getInningsNumber();
+        int number = inningsParam == null ? latestInnings : inningsParam;
+        Innings inn = allInnings.stream()
+                .filter(i -> i.getInningsNumber() == number)
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("Innings not found: " + number));
+
+        List<Ball> balls = ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, number);
 
         // ----- aggregate every delivery once -----
         Map<String, BatterAgg> batters = new HashMap<>();
@@ -173,13 +194,13 @@ public class ScorecardService {
         }
 
         // ----- who is at the crease (same state machine the simulator uses) -----
-        List<String> battingOrder = generator.battingOrder(innings);
-        InningsState state = generator.restore(innings, balls);
-        boolean complete = generator.isComplete(state);
+        Squad squad = rosters.squad(inn.getBattingTeam());
+        List<String> battingOrder = squad.players();
+        InningsState state = generator.restore(number, inn.getBattingTeam(), inn.getBowlingTeam(), format,
+                inn.getTarget(), balls);
+        boolean complete = Boolean.TRUE.equals(inn.getCompleted());
         String strikerName = battingOrder.get(state.striker());
         String nonStrikerName = battingOrder.get(state.nonStriker());
-        String captain = generator.captain(innings);
-        String keeper = generator.wicketKeeper(innings);
 
         List<BatterLine> batting = new ArrayList<>();
         for (String name : battingOrder) {
@@ -199,8 +220,8 @@ public class ScorecardService {
 
             batting.add(new BatterLine(
                     name,
-                    name.equals(captain),
-                    name.equals(keeper),
+                    name.equals(squad.captain()),
+                    name.equals(squad.keeper()),
                     status,
                     runs,
                     faced,
@@ -221,29 +242,13 @@ public class ScorecardService {
                 name, oversText(a.legalBalls), a.legalBalls, a.maidens, a.runs, a.wickets,
                 rate(a.runs, a.legalBalls, 6), a.wides, a.noBalls)));
 
-        // ----- innings tabs -----
-        List<InningsSummary> inningsList = new ArrayList<>();
-        for (InningsSummaryRepository.Row row : summaryRepository.summaries(matchId,
-                Math.max(0, latestInnings - MAX_INNINGS_TABS))) {
-            int rowInnings = row.getInnings();
-            int rowWickets = row.getWickets().intValue();
-            int rowLegal = row.getLegalBalls().intValue();
-            boolean rowComplete = rowInnings < latestInnings
-                    || rowWickets >= BallGenerator.MAX_WICKETS || rowLegal >= BallGenerator.MAX_LEGAL_BALLS;
-            inningsList.add(new InningsSummary(rowInnings, teamOf(match, rowInnings),
-                    row.getRuns().intValue(), rowWickets, oversText(rowLegal), rowComplete));
-        }
-        if (inningsList.stream().noneMatch(i -> i.innings() == latestInnings)) {
-            inningsList.add(new InningsSummary(latestInnings, teamOf(match, latestInnings), 0, 0, "0.0", false));
-        }
-
         return new ScorecardResponse(
                 matchId,
                 match.getStatus(),
-                innings,
+                number,
                 latestInnings,
-                teamOf(match, innings),
-                teamOf(match, innings + 1),
+                inn.getBattingTeam(),
+                inn.getBowlingTeam(),
                 totalRuns,
                 wickets,
                 oversText(legalBalls),
@@ -251,6 +256,10 @@ public class ScorecardService {
                 extrasTotal,
                 legalBalls,
                 complete,
+                Boolean.TRUE.equals(inn.getDeclared()),
+                inn.getEndReason(),
+                inn.getTarget(),
+                format.oversPerInnings(),
                 lastSeq,
                 complete ? null : strikerName,
                 complete ? null : nonStrikerName,
@@ -261,9 +270,11 @@ public class ScorecardService {
                 inningsList);
     }
 
-    /** Mirrors the simulator: odd innings are batted by team A, even innings by team B. */
-    private String teamOf(Match match, int innings) {
-        return innings % 2 == 1 ? match.getTeamA() : match.getTeamB();
+    private static InningsSummary summary(Innings i) {
+        return new InningsSummary(i.getInningsNumber(), i.getBattingTeam(), i.getBowlingTeam(), i.getTotalRuns(),
+                i.getWickets(), oversText(i.getLegalBalls()), i.getLegalBalls(),
+                Boolean.TRUE.equals(i.getCompleted()), Boolean.TRUE.equals(i.getDeclared()),
+                i.getEndReason(), i.getTarget());
     }
 
     private static String oversText(int legalBalls) {

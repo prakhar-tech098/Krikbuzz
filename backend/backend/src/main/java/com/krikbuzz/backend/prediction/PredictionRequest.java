@@ -1,6 +1,5 @@
 package com.krikbuzz.backend.prediction;
 
-import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -12,8 +11,7 @@ public record PredictionRequest(
         Integer innings,
 
         @NotNull(message = "over is required")
-        @Min(value = 0, message = "over must be between 0 and 19")
-        @Max(value = 19, message = "over must be between 0 and 19")
+        @Min(value = 0, message = "over must be 0 or greater")
         Integer over,
 
         @NotBlank(message = "bucket is required")

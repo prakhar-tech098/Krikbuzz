@@ -1,5 +1,4 @@
 export const MAX_WICKETS = 10;
-export const MAX_LEGAL_BALLS = 120;
 
 export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -12,6 +11,23 @@ export const fmtNumber = (value) => {
 };
 
 export const teamCode = (name) => (name ? name.slice(0, 3).toUpperCase() : '');
+
+/** 1 -> "1st", 2 -> "2nd", 3 -> "3rd", 4 -> "4th" */
+export function ordinal(n) {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  return `${n}${['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`;
+}
+
+export const inningsLabel = (n) => `${ordinal(n)} INNINGS`;
+
+/** Mirrors the backend rules: all out, overs complete or target reached (declarations arrive via matchState). */
+export function isInningsComplete(sc, wickets, legalBalls, totalRuns) {
+  if (wickets >= MAX_WICKETS) return true;
+  if (sc.oversPerInnings != null && legalBalls >= sc.oversPerInnings * 6) return true;
+  if (sc.target != null && totalRuns >= sc.target) return true;
+  return false;
+}
 
 export function dismissalText(type, bowler, fielder) {
   switch (type) {
@@ -37,7 +53,6 @@ const concededOffBowler = (ball) =>
 /**
  * Applies ONE delivery to the scorecard of its innings. Pure function (returns a new object).
  * `allBalls` is the live ball buffer; it is only used to detect maiden overs.
- * Callers guarantee ball.seq === scorecard.lastSeq + 1-or-later within the same innings.
  */
 export function applyBallToScorecard(sc, ball, allBalls) {
   const isWide = ball.extraType === 'WIDE';
@@ -46,7 +61,7 @@ export function applyBallToScorecard(sc, ball, allBalls) {
   const totalRuns = sc.totalRuns + ball.runs + ball.extras;
   const legalBalls = sc.legalBalls + (legal ? 1 : 0);
   const wickets = sc.wickets + (ball.wicket ? 1 : 0);
-  const complete = wickets >= MAX_WICKETS || legalBalls >= MAX_LEGAL_BALLS;
+  const complete = isInningsComplete(sc, wickets, legalBalls, totalRuns);
 
   // ----- extras -----
   const extrasBreakdown = { ...sc.extrasBreakdown, total: sc.extrasBreakdown.total + ball.extras };
@@ -155,7 +170,7 @@ export function applyBallToScorecard(sc, ball, allBalls) {
   const overs = fmtOvers(legalBalls);
   const inningsList = sc.inningsList.map((entry) =>
     entry.innings === sc.innings
-      ? { ...entry, runs: totalRuns, wickets, overs, completed: entry.completed || complete }
+      ? { ...entry, runs: totalRuns, wickets, overs, legalBalls, completed: entry.completed || complete }
       : entry,
   );
 

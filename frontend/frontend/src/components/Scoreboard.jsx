@@ -41,12 +41,9 @@ function Stat({ label, value }) {
   );
 }
 
-export default function Scoreboard({ match, scoreboard, lastBall, balls, status, loading, error }) {
+export default function Scoreboard({ match, scoreboard, battingTeam, lastBall, balls, status, loading, error }) {
   const isLive = match?.status === 'LIVE';
   const connected = status === 'live';
-
-  // The simulator alternates innings between teamA (odd innings) and teamB (even innings).
-  const battingTeam = scoreboard && match ? (scoreboard.innings % 2 === 1 ? match.teamA : match.teamB) : null;
 
   const thisOver = lastBall
     ? balls.filter((b) => b.innings === lastBall.innings && b.over === lastBall.over)

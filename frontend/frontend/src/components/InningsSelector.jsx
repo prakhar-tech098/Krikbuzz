@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
-import { teamCode } from '../utils/scorecard.js';
+import { inningsLabel, teamCode } from '../utils/scorecard.js';
 
-export default function InningsSelector({ inningsList, current, onSelect }) {
+export default function InningsSelector({ inningsList, current, liveInnings, onSelect }) {
   const activeRef = useRef(null);
 
   useEffect(() => {
@@ -18,6 +18,7 @@ export default function InningsSelector({ inningsList, current, onSelect }) {
     >
       {inningsList.map((inn) => {
         const active = inn.innings === current;
+        const live = inn.innings === liveInnings && !inn.completed;
         return (
           <button
             key={inn.innings}
@@ -30,13 +31,23 @@ export default function InningsSelector({ inningsList, current, onSelect }) {
               active ? 'border-live text-live' : 'border-transparent text-slate-300 hover:text-white'
             }`}
           >
-            <span className="block text-sm font-semibold tabular-nums">
-              {teamCode(inn.battingTeam)} {inn.runs}/{inn.wickets} ({inn.overs})
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              {inningsLabel(inn.innings)}
+              {live && (
+                <span className="inline-flex items-center gap-1 text-live">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-live" aria-hidden="true" />
+                  LIVE
+                </span>
+              )}
             </span>
-            <span className="block text-[11px] uppercase tracking-wider text-slate-500">
-              Innings {inn.innings}
-              {!inn.completed && ' · live'}
+            <span className="block text-sm font-semibold">
+              <span title={inn.battingTeam}>{teamCode(inn.battingTeam)}</span>{' '}
+              <span className="tabular-nums">
+                {inn.runs}/{inn.wickets}
+                {inn.declared ? 'd' : ''}
+              </span>
             </span>
+            <span className="block text-xs tabular-nums text-slate-400">{inn.overs} ov</span>
           </button>
         );
       })}

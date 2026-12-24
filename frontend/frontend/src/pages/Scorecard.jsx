@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bot, ClipboardList, MessageSquare, Mic, Target, Trophy, Loader2, AlertCircle } from 'lucide-react';
+import { AlertCircle, Bot, ClipboardList, Loader2, MessageSquare, Mic, Target, Trophy } from 'lucide-react';
 import Navbar from '../components/Navbar.jsx';
 import MatchHeader from '../components/MatchHeader.jsx';
 import InningsSelector from '../components/InningsSelector.jsx';
@@ -31,17 +31,35 @@ export default function Scorecard() {
   const [scoreboard, setScoreboard] = useState(null);
   const [scoreboardError, setScoreboardError] = useState(null);
 
-  const { balls, status, loading, error, chatMessages, ballTick, overTick, lastBall } = useMatchSocket(MATCH_ID);
-  const sc = useScorecard(MATCH_ID, balls, status);
+  const { balls, status, loading, error, chatMessages, ballTick, overTick, lastBall, matchUpdate, stateTick } =
+    useMatchSocket(MATCH_ID);
+  const sc = useScorecard(MATCH_ID, balls, status, stateTick);
+  const { latest, viewed } = sc;
 
-  useEffect(() => {
+  // ----- match (status, format, toss, target, winner, result) -----
+  const loadMatch = useCallback(() => {
     matchApi
       .getMatch()
       .then(({ data }) => setMatch(data))
       .catch((err) => setScoreboardError(errorMessage(err, 'Could not load match details.')));
   }, []);
 
-  // /scoreboard (latest innings) feeds the Commentary tab and the prediction panel.
+  useEffect(() => {
+    loadMatch();
+    const interval = setInterval(loadMatch, 30000);
+    return () => clearInterval(interval);
+  }, [loadMatch]);
+
+  useEffect(() => {
+    if (status === 'live') loadMatch(); // reconnect recovery
+  }, [status, loadMatch]);
+
+  // Lifecycle frames (toss, innings start/break, completion, result) update the match immediately.
+  useEffect(() => {
+    if (matchUpdate?.match) setMatch((prev) => ({ ...(prev ?? {}), ...matchUpdate.match }));
+  }, [matchUpdate]);
+
+  // ----- /scoreboard of the latest innings (commentary tab) -----
   const inFlight = useRef(false);
   const pending = useRef(false);
 
@@ -73,10 +91,11 @@ export default function Scorecard() {
   }, [refreshScoreboard]);
 
   useEffect(() => {
-    if (ballTick > 0) refreshScoreboard();
-  }, [ballTick, refreshScoreboard]);
+    if (ballTick > 0 || stateTick > 0) refreshScoreboard();
+  }, [ballTick, stateTick, refreshScoreboard]);
 
-  const { scorecard } = sc;
+  const liveInnings = match?.status === 'LIVE' ? match.currentInnings : null;
+  const notStarted = latest && latest.innings === 0;
 
   return (
     <div className="min-h-screen pb-10">
@@ -85,7 +104,7 @@ export default function Scorecard() {
       <main className="mx-auto max-w-5xl space-y-4 px-4 py-5">
         <MatchHeader
           match={match}
-          scorecard={scorecard}
+          scorecard={latest}
           status={status}
           balls={balls}
           loading={sc.loading}
@@ -119,30 +138,48 @@ export default function Scorecard() {
         <div id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
           {tab === 'scorecard' && (
             <div className="space-y-4">
-              {sc.error && scorecard && (
+              {sc.error && latest && (
                 <p className="flex items-center gap-2 rounded-xl bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
                   <AlertCircle size={16} aria-hidden="true" /> {sc.error}
                 </p>
               )}
 
-              {scorecard ? (
-                <>
-                  <div className="card p-0">
-                    <InningsSelector
-                      inningsList={scorecard.inningsList}
-                      current={scorecard.innings}
-                      onSelect={sc.selectInnings}
-                    />
-                  </div>
-                  <BattingScorecard scorecard={scorecard} />
-                  <FallOfWickets fallOfWickets={scorecard.fallOfWickets} />
-                  <BowlingScorecard bowling={scorecard.bowling} />
-                </>
-              ) : (
+              {!latest && (
                 <p className="flex items-center gap-2 py-8 text-sm text-slate-400">
                   <Loader2 className="animate-spin" size={18} aria-hidden="true" />
                   {sc.error ? sc.error : 'Loading scorecard…'}
                 </p>
+              )}
+
+              {notStarted && (
+                <p className="card text-sm text-slate-300">
+                  The scorecard appears as soon as the toss is done and the first innings begins.
+                </p>
+              )}
+
+              {latest && !notStarted && (
+                <>
+                  <div className="card p-0">
+                    <InningsSelector
+                      inningsList={latest.inningsList}
+                      current={viewed?.innings ?? latest.innings}
+                      liveInnings={liveInnings}
+                      onSelect={sc.selectInnings}
+                    />
+                  </div>
+
+                  {sc.viewedLoading || !viewed ? (
+                    <p className="flex items-center gap-2 py-6 text-sm text-slate-400">
+                      <Loader2 className="animate-spin" size={18} aria-hidden="true" /> Loading innings…
+                    </p>
+                  ) : (
+                    <>
+                      <BattingScorecard scorecard={viewed} />
+                      <FallOfWickets fallOfWickets={viewed.fallOfWickets} />
+                      <BowlingScorecard bowling={viewed.bowling} />
+                    </>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -152,6 +189,7 @@ export default function Scorecard() {
               <Scoreboard
                 match={match}
                 scoreboard={scoreboard}
+                battingTeam={latest?.battingTeam}
                 lastBall={lastBall}
                 balls={balls}
                 status={status}
@@ -162,7 +200,7 @@ export default function Scorecard() {
             </div>
           )}
 
-          {tab === 'predictions' && <PredictionPanel lastBall={lastBall} scoreboard={scoreboard} overTick={overTick} />}
+          {tab === 'predictions' && <PredictionPanel match={match} lastBall={lastBall} overTick={overTick} />}
           {tab === 'leaderboard' && <Leaderboard overTick={overTick} />}
           {tab === 'chat' && <ChatPanel liveMessages={chatMessages} />}
           {tab === 'ask' && <AskMatch />}

@@ -31,8 +31,8 @@ export default function Login() {
 
     setSubmitting(true);
     try {
-      await login(email.trim(), password);
-      navigate(location.state?.from || '/', { replace: true });
+            const session = await login(email.trim(), password);
+      navigate(session.user?.role === 'ADMIN' ? '/admin' : location.state?.from || '/', { replace: true });
     } catch (err) {
       setServerError(
         err.response?.status === 401 ? 'Invalid email or password.' : errorMessage(err, 'Could not sign in.'),

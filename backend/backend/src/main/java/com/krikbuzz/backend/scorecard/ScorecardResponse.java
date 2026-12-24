@@ -17,6 +17,10 @@ public record ScorecardResponse(
         int extras,
         int legalBalls,
         boolean inningsComplete,
+        boolean declared,
+        String endReason,
+        Integer target,
+        Integer oversPerInnings,
         long lastSeq,
         String striker,
         String nonStriker,
@@ -67,7 +71,9 @@ public record ScorecardResponse(
     public record FallOfWicket(int wicket, int runs, String over, String batsman) {
     }
 
-    public record InningsSummary(int innings, String battingTeam, int runs, int wickets, String overs,
-                                 boolean completed) {
-    }//Hello
+    /** One entry per innings that actually exists, in order. */
+    public record InningsSummary(int innings, String battingTeam, String bowlingTeam, int runs, int wickets,
+                                 String overs, int legalBalls, boolean completed, boolean declared,
+                                 String endReason, Integer target) {
+    }
 }

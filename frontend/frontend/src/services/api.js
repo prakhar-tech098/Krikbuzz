@@ -100,3 +100,13 @@ export const chatApi = {
 export const askApi = {
   ask: (question, id = MATCH_ID) => http.post(`/api/matches/${id}/ask`, { question }),
 };
+
+export const adminApi = {
+  /** Wipes the match and starts a fresh one in the given format (T20 | ODI | TEST). The simulator does the toss. */
+  startMatch: (format, id = MATCH_ID) =>
+    http.post(`/api/admin/matches/${id}/reset`, null, { params: { format } }),
+  abandon: (noResult = false, id = MATCH_ID) =>
+    http.post(`/api/admin/matches/${id}/abandon`, null, { params: { noResult } }),
+  simulator: () => http.get('/api/admin/simulator'),
+  setSpeed: (mode) => http.post('/api/admin/simulator/speed', null, { params: { mode } }),
+};

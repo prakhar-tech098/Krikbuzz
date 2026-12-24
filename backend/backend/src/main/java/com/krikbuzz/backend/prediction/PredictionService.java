@@ -3,14 +3,17 @@ package com.krikbuzz.backend.prediction;
 import com.krikbuzz.backend.ball.Ball;
 import com.krikbuzz.backend.ball.BallRecordedEvent;
 import com.krikbuzz.backend.ball.BallRepository;
-import com.krikbuzz.backend.ball.BallRepository.InningsTotals;
 import com.krikbuzz.backend.ball.BallRepository.OverRuns;
+import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.entity.User;
 import com.krikbuzz.backend.exception.ApiException;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
+import com.krikbuzz.backend.match.InningsRepository;
+import com.krikbuzz.backend.match.MatchFormat;
+import com.krikbuzz.backend.match.MatchLifecycleService;
+import com.krikbuzz.backend.match.MatchStatus;
 import com.krikbuzz.backend.repository.MatchRepository;
 import com.krikbuzz.backend.repository.UserRepository;
-import com.krikbuzz.backend.simulator.BallGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -38,21 +41,23 @@ public class PredictionService {
     public static final int ADJACENT_POINTS = 3;
 
     private static final List<String> BUCKETS = List.of("0-5", "6-10", "11+");
-    private static final int OVERS_PER_INNINGS = BallGenerator.MAX_LEGAL_BALLS / 6;
 
     private final PredictionRepository predictionRepository;
     private final BallRepository ballRepository;
+    private final InningsRepository inningsRepository;
     private final MatchRepository matchRepository;
     private final UserRepository userRepository;
     private final TransactionTemplate requiresNew;
 
     public PredictionService(PredictionRepository predictionRepository,
                              BallRepository ballRepository,
+                             InningsRepository inningsRepository,
                              MatchRepository matchRepository,
                              UserRepository userRepository,
                              PlatformTransactionManager transactionManager) {
         this.predictionRepository = predictionRepository;
         this.ballRepository = ballRepository;
+        this.inningsRepository = inningsRepository;
         this.matchRepository = matchRepository;
         this.userRepository = userRepository;
         this.requiresNew = new TransactionTemplate(transactionManager);
@@ -72,18 +77,33 @@ public class PredictionService {
         int over = request.over();
         String bucket = request.bucket();
 
-        if (over < 0 || over >= OVERS_PER_INNINGS || !BUCKETS.contains(bucket)) {
+        User user = findUser(email);
+
+        Match match = matchRepository.findByIdForUpdate(matchId)
+                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
+        MatchFormat format = MatchLifecycleService.formatOf(match);
+        MatchStatus status = MatchStatus.valueOf(match.getStatus());
+
+        Integer oversLimit = format.oversPerInnings();
+        if (!BUCKETS.contains(bucket) || over < 0 || (oversLimit != null && over >= oversLimit)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid over or bucket");
         }
 
-        User user = findUser(email);
-
-        matchRepository.findByIdForUpdate(matchId)
-                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
-
-        int current = currentInnings(matchId);
-        if (innings != current) {
-            throw new ApiException(HttpStatus.CONFLICT, "Predictions are only open for innings " + current);
+        int openInnings;
+        if (status == MatchStatus.UPCOMING) {
+            openInnings = 1;
+        } else if (status == MatchStatus.LIVE) {
+            openInnings = match.getCurrentInnings();
+        } else if (status == MatchStatus.INNINGS_BREAK) {
+            openInnings = match.getCurrentInnings() + 1;
+        } else {
+            throw new ApiException(HttpStatus.CONFLICT, "Predictions are closed: the match is " + status);
+        }
+        if (openInnings > format.maxInnings()) {
+            throw new ApiException(HttpStatus.CONFLICT, "Predictions are closed: no innings left to play");
+        }
+        if (innings != openInnings) {
+            throw new ApiException(HttpStatus.CONFLICT, "Predictions are only open for innings " + openInnings);
         }
 
         if (ballRepository.existsByMatchIdAndInningsAndOverNumberGreaterThanEqual(matchId, innings, over)) {
@@ -125,9 +145,8 @@ public class PredictionService {
     // ---------- automatic scoring ----------
 
     /**
-     * Runs after the ball's own transaction has committed. Scoring happens in a separate transaction so a
-     * scoring failure can never affect ball persistence; any over missed here is caught up the next time
-     * a later over completes (scoring always covers every pending over up to the completed one).
+     * Runs after the ball's own transaction has committed, in a separate transaction, so a scoring failure
+     * can never affect ball persistence. Any over missed here is caught up when a later over completes.
      */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onBallRecorded(BallRecordedEvent event) {
@@ -144,16 +163,14 @@ public class PredictionService {
         }
     }
 
-    /** An over is complete on its 6th legal delivery, or when the innings ends (all out) during it. */
+    /** An over is complete on its 6th legal delivery, or when the innings ends during it. */
     private boolean isOverCompleted(Ball ball) {
         if (Boolean.TRUE.equals(ball.getLegalDelivery()) && ball.getBallNumber() == 6) {
             return true;
         }
-        if (Boolean.TRUE.equals(ball.getWicket())) {
-            InningsTotals totals = ballRepository.totals(ball.getMatchId(), ball.getInnings());
-            return totals.getWickets().intValue() >= BallGenerator.MAX_WICKETS;
-        }
-        return false;
+        return inningsRepository.findByMatchIdAndInningsNumber(ball.getMatchId(), ball.getInnings())
+                .map(i -> Boolean.TRUE.equals(i.getCompleted()))
+                .orElse(false);
     }
 
     /** Must run inside a transaction. Idempotent: only PENDING rows are touched, and they are row-locked. */
@@ -199,20 +216,6 @@ public class PredictionService {
             case 1 -> ADJACENT_POINTS;
             default -> 0;
         };
-    }
-
-    // ---------- helpers ----------
-
-    /** The innings predictions are open for: the latest innings, or the next one if the latest has ended. */
-    private int currentInnings(String matchId) {
-        Integer latest = ballRepository.findMaxInnings(matchId);
-        if (latest == null) {
-            return 1;
-        }
-        InningsTotals totals = ballRepository.totals(matchId, latest);
-        boolean complete = totals.getWickets().intValue() >= BallGenerator.MAX_WICKETS
-                || totals.getLegalBalls().intValue() >= BallGenerator.MAX_LEGAL_BALLS;
-        return complete ? latest + 1 : latest;
     }
 
     private User findUser(String email) {

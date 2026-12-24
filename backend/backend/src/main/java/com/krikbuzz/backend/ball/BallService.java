@@ -1,6 +1,8 @@
 package com.krikbuzz.backend.ball;
 
+import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
+import com.krikbuzz.backend.match.MatchLifecycleService;
 import com.krikbuzz.backend.repository.MatchRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
@@ -36,18 +38,25 @@ public class BallService {
 
     private final BallRepository ballRepository;
     private final MatchRepository matchRepository;
+    private final MatchLifecycleService lifecycle;
     private final ApplicationEventPublisher eventPublisher;
 
     /**
-     * Locks the match row so sequence allocation is serialized per match, assigns max(seq)+1,
-     * persists, and publishes an event that is delivered only after the transaction commits.
+     * One transaction, under the match row lock: validate the match accepts deliveries, allocate seq,
+     * save the ball, update innings totals and (if the innings or match ends) the match state.
+     * The ball event is published before any state event so clients see the last ball first.
      */
     @Transactional
     public Ball recordBall(NewBall in) {
-        matchRepository.findByIdForUpdate(in.matchId())
+        Match match = matchRepository.findByIdForUpdate(in.matchId())
                 .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + in.matchId()));
 
-        long nextSeq = ballRepository.findMaxSeq(in.matchId()) + 1;
+        lifecycle.assertAcceptingDeliveries(match, in.innings());
+
+        // Monotonic across admin resets: never reuse a seq that clients may already have seen.
+        long issued = match.getSeqCounter() == null ? 0L : match.getSeqCounter();
+        long nextSeq = Math.max(issued, ballRepository.findMaxSeq(in.matchId())) + 1;
+        match.setSeqCounter(nextSeq);
 
         Ball ball = Ball.builder()
                 .matchId(in.matchId())
@@ -69,6 +78,7 @@ public class BallService {
 
         Ball saved = ballRepository.saveAndFlush(ball);
         eventPublisher.publishEvent(new BallRecordedEvent(saved));
+        lifecycle.afterDelivery(match, saved);
         return saved;
     }
 
@@ -95,8 +105,6 @@ public class BallService {
     public List<Ball> getInningsBalls(String matchId, int innings) {
         return ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, innings);
     }
-
-    //very important
 
     @Transactional(readOnly = true)
     public long getLastSeq(String matchId) {

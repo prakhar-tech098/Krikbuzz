@@ -2,9 +2,10 @@ package com.krikbuzz.backend.simulator;
 
 import com.krikbuzz.backend.ball.Ball;
 import com.krikbuzz.backend.ball.BallService.NewBall;
+import com.krikbuzz.backend.match.MatchFormat;
+import com.krikbuzz.backend.simulator.TeamRosters.Squad;
 import org.springframework.stereotype.Component;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -12,38 +13,67 @@ import java.util.concurrent.ThreadLocalRandom;
 public class BallGenerator {
 
     public static final int MAX_WICKETS = 10;
-    public static final int MAX_LEGAL_BALLS = 120;
 
-    // Batting order is the array order. Bowlers are always indices 6-10.
-    private static final String[] TEAM_A_XI = {
-            "R. Verma", "S. Kapoor", "V. Malhotra", "A. Nair", "K. Iyer", "H. Mehta",
-            "R. Jadhav", "K. Rao", "M. Khan", "S. Reddy", "J. Bhatt"
-    };
+    /** Percent chances per delivery, bat-run weights for [0,1,2,3,4,6], and a baseline run rate. */
+    private record Profile(double wide, double noBall, double bye, double legBye, double wicket,
+                           double[] bat, double baseRunRate) {
+    }
 
-    private static final String[] TEAM_B_XI = {
-            "T. Hall", "M. Brooks", "S. Carter", "G. Mitchell", "M. Turner", "T. Walsh",
-            "A. Hughes", "P. Cooper", "M. Ellis", "A. Foster", "J. Hayes"
-    };
+    private static final Profile T20_PROFILE =
+            new Profile(4.0, 2.0, 1.5, 2.5, 5.0, new double[]{38, 30, 9, 1.5, 13, 8.5}, 8.0);
+    private static final Profile ODI_PROFILE =
+            new Profile(3.0, 1.0, 1.2, 1.8, 3.0, new double[]{50, 31, 7, 0.8, 8, 3.2}, 5.8);
+    private static final Profile TEST_PROFILE =
+            new Profile(0.8, 1.0, 1.0, 1.2, 2.0, new double[]{58, 24, 6, 0.8, 9, 2.2}, 3.2);
 
-    private static final int TEAM_A_CAPTAIN = 2;
-    private static final int TEAM_A_KEEPER = 3;
-    private static final int TEAM_B_CAPTAIN = 2;
-    private static final int TEAM_B_KEEPER = 4;
+    private static final int[] BAT_RUNS = {0, 1, 2, 3, 4, 6};
+
+    private final TeamRosters rosters;
+
+    public BallGenerator(TeamRosters rosters) {
+        this.rosters = rosters;
+    }
 
     public static final class InningsState {
         private final int innings;
+        private final String battingTeam;
+        private final String bowlingTeam;
+        private final MatchFormat format;
+        private final Integer target;
+        private final Squad battingSquad;
+        private final Squad bowlingSquad;
         private int legalBalls;
         private int wickets;
+        private int runs;
         private int striker = 0;
         private int nonStriker = 1;
         private int nextBatsman = 2;
 
-        private InningsState(int innings) {
+        private InningsState(int innings, String battingTeam, String bowlingTeam, MatchFormat format,
+                             Integer target, Squad battingSquad, Squad bowlingSquad) {
             this.innings = innings;
+            this.battingTeam = battingTeam;
+            this.bowlingTeam = bowlingTeam;
+            this.format = format;
+            this.target = target;
+            this.battingSquad = battingSquad;
+            this.bowlingSquad = bowlingSquad;
         }
 
         public int innings() {
             return innings;
+        }
+
+        public String battingTeam() {
+            return battingTeam;
+        }
+
+        public String bowlingTeam() {
+            return bowlingTeam;
+        }
+
+        public int runs() {
+            return runs;
         }
 
         public int legalBalls() {
@@ -65,33 +95,18 @@ public class BallGenerator {
         }
     }
 
-    // ---------- roster ----------
+    // ---------------------------------------------------------------- state
 
-    /** Batting order of the side batting in the given innings (odd innings: team A, even: team B). */
-    public List<String> battingOrder(int innings) {
-        return List.of(battingXi(innings));
+    public InningsState newInnings(int innings, String battingTeam, String bowlingTeam,
+                                   MatchFormat format, Integer target) {
+        return new InningsState(innings, battingTeam, bowlingTeam, format, target,
+                rosters.squad(battingTeam), rosters.squad(bowlingTeam));
     }
 
-    public List<String> fieldingXi(int innings) {
-        return List.of(fieldingTeam(innings));
-    }
-
-    public String captain(int innings) {
-        return innings % 2 == 1 ? TEAM_A_XI[TEAM_A_CAPTAIN] : TEAM_B_XI[TEAM_B_CAPTAIN];
-    }
-
-    public String wicketKeeper(int innings) {
-        return innings % 2 == 1 ? TEAM_A_XI[TEAM_A_KEEPER] : TEAM_B_XI[TEAM_B_KEEPER];
-    }
-
-    // ---------- innings state ----------
-
-    public InningsState newInnings(int innings) {
-        return new InningsState(innings);
-    }
-
-    public InningsState restore(int innings, List<Ball> balls) {
-        InningsState state = new InningsState(innings);
+    /** Rebuilds the exact crease/strike state by replaying the stored deliveries. */
+    public InningsState restore(int innings, String battingTeam, String bowlingTeam, MatchFormat format,
+                                Integer target, List<Ball> balls) {
+        InningsState state = newInnings(innings, battingTeam, bowlingTeam, format, target);
         for (Ball b : balls) {
             apply(state, b.getRuns(), b.getExtras(), b.getExtraType(),
                     Boolean.TRUE.equals(b.getWicket()), Boolean.TRUE.equals(b.getLegalDelivery()));
@@ -99,57 +114,12 @@ public class BallGenerator {
         return state;
     }
 
-    public boolean isComplete(InningsState s) {
-        return s.wickets >= MAX_WICKETS || s.legalBalls >= MAX_LEGAL_BALLS;
-    }
-
-    // ---------- delivery generation ----------
-
-    public NewBall generate(String matchId, InningsState s) {
-        String[] batting = battingXi(s.innings);
-        String[] bowling = bowlers(s.innings);
-
-        String batsman = batting[s.striker];
-        int over = s.legalBalls / 6;
-        int ballSlot = s.legalBalls % 6 + 1;
-        String bowler = bowling[over % bowling.length];
-        String lead = bowler + " to " + batsman + ", ";
-
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        double roll = rnd.nextDouble() * 100.0;
-
-        if (roll < 4.0) {
-            return build(matchId, s, over, ballSlot, 0, 1, "WIDE", false, null, null, false,
-                    batsman, bowler, lead + "wide!");
-        }
-        if (roll < 6.0) {
-            int bat = batRuns(rnd);
-            return build(matchId, s, over, ballSlot, bat, 1, "NO_BALL", false, null, null, false,
-                    batsman, bowler, lead + "no-ball! " + describe(bat));
-        }
-        if (roll < 7.5) {
-            int by = pick(rnd, 1, 1, 1, 2, 4);
-            return build(matchId, s, over, ballSlot, 0, by, "BYE", false, null, null, true,
-                    batsman, bowler, lead + by + (by == 1 ? " bye" : " byes"));
-        }
-        if (roll < 10.0) {
-            int lb = pick(rnd, 1, 1, 2);
-            return build(matchId, s, over, ballSlot, 0, lb, "LEG_BYE", false, null, null, true,
-                    batsman, bowler, lead + lb + (lb == 1 ? " leg bye" : " leg byes"));
-        }
-        if (roll < 15.0) {
-            String type = wicketType(rnd);
-            String fielder = fielderFor(type, s.innings, bowler, rnd);
-            return build(matchId, s, over, ballSlot, 0, 0, null, true, type, fielder, true,
-                    batsman, bowler, lead + "OUT! " + wicketText(type, bowler, fielder));
-        }
-
-        int bat = batRuns(rnd);
-        return build(matchId, s, over, ballSlot, bat, 0, null, false, null, null, true,
-                batsman, bowler, lead + describe(bat));
-    }
-
+    /**
+     * Applies one delivery: totals, wicket and incoming batter, strike change after odd runs
+     * (byes and leg-byes included) and at the end of every over.
+     */
     public void apply(InningsState s, int runs, int extras, String extraType, boolean wicket, boolean legal) {
+        s.runs += runs + extras;
         if (legal) {
             s.legalBalls++;
         }
@@ -180,20 +150,109 @@ public class BallGenerator {
         s.nonStriker = tmp;
     }
 
-    private String[] battingXi(int innings) {
-        return innings % 2 == 1 ? TEAM_A_XI : TEAM_B_XI;
+    // ---------------------------------------------------------------- generation
+
+    public NewBall generate(String matchId, InningsState s) {
+        Profile p = profile(s.format);
+        List<String> bowlers = s.bowlingSquad.bowlers();
+
+        String batsman = s.battingSquad.players().get(s.striker);
+        int over = s.legalBalls / 6;
+        int ballSlot = s.legalBalls % 6 + 1;
+        String bowler = bowlers.get(over % bowlers.size()); // bowler changes after every completed over
+        String lead = bowler + " to " + batsman + ", ";
+
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        double tempo = tempo(s, p);
+        double[] phase = phase(s.format, over); // [boundary factor, wicket factor]
+        double wicketP = p.wicket() * phase[1] * (0.8 + 0.2 * tempo);
+
+        double roll = rnd.nextDouble() * 100.0;
+        double edge = p.wide();
+        if (roll < edge) {
+            return build(matchId, s, over, ballSlot, 0, 1, "WIDE", false, null, null, false,
+                    batsman, bowler, lead + "wide!");
+        }
+        edge += p.noBall();
+        if (roll < edge) {
+            int bat = batRuns(rnd, p, tempo, phase);
+            return build(matchId, s, over, ballSlot, bat, 1, "NO_BALL", false, null, null, false,
+                    batsman, bowler, lead + "no-ball! " + describe(bat));
+        }
+        edge += p.bye();
+        if (roll < edge) {
+            int by = pick(rnd, 1, 1, 1, 2, 4);
+            return build(matchId, s, over, ballSlot, 0, by, "BYE", false, null, null, true,
+                    batsman, bowler, lead + by + (by == 1 ? " bye" : " byes"));
+        }
+        edge += p.legBye();
+        if (roll < edge) {
+            int lb = pick(rnd, 1, 1, 2);
+            return build(matchId, s, over, ballSlot, 0, lb, "LEG_BYE", false, null, null, true,
+                    batsman, bowler, lead + lb + (lb == 1 ? " leg bye" : " leg byes"));
+        }
+        edge += wicketP;
+        if (roll < edge) {
+            String type = wicketType(rnd);
+            String fielder = fielderFor(type, s, bowler, rnd);
+            return build(matchId, s, over, ballSlot, 0, 0, null, true, type, fielder, true,
+                    batsman, bowler, lead + "OUT! " + wicketText(type, bowler, fielder));
+        }
+
+        int bat = batRuns(rnd, p, tempo, phase);
+        return build(matchId, s, over, ballSlot, bat, 0, null, false, null, null, true,
+                batsman, bowler, lead + describe(bat));
     }
 
-    private String[] fieldingTeam(int innings) {
-        return innings % 2 == 1 ? TEAM_B_XI : TEAM_A_XI;
+    private Profile profile(MatchFormat format) {
+        return switch (format) {
+            case T20 -> T20_PROFILE;
+            case ODI -> ODI_PROFILE;
+            case TEST -> TEST_PROFILE;
+        };
     }
 
-    private String fieldingKeeper(int innings) {
-        return innings % 2 == 1 ? TEAM_B_XI[TEAM_B_KEEPER] : TEAM_A_XI[TEAM_A_KEEPER];
+    /** Required rate vs baseline when chasing in a limited-overs innings (1.0 = neutral). */
+    private double tempo(InningsState s, Profile p) {
+        if (s.target == null || !s.format.isLimitedOvers()) {
+            return 1.0;
+        }
+        int ballsLeft = s.format.ballsPerInnings() - s.legalBalls;
+        if (ballsLeft <= 0) {
+            return 1.0;
+        }
+        double required = Math.max(0, s.target - s.runs) * 6.0 / ballsLeft;
+        return Math.min(2.0, Math.max(0.5, required / p.baseRunRate()));
     }
 
-    private String[] bowlers(int innings) {
-        return Arrays.copyOfRange(fieldingTeam(innings), 6, 11);
+    /** Powerplay / middle / death-overs factors for boundaries and wickets. */
+    private double[] phase(MatchFormat format, int over) {
+        if (format == MatchFormat.T20) {
+            if (over < 6) return new double[]{1.15, 0.9};
+            if (over >= 16) return new double[]{1.3, 1.25};
+        } else if (format == MatchFormat.ODI) {
+            if (over < 10) return new double[]{1.1, 0.9};
+            if (over >= 40) return new double[]{1.35, 1.2};
+        }
+        return new double[]{1.0, 1.0};
+    }
+
+    private int batRuns(ThreadLocalRandom rnd, Profile p, double tempo, double[] phase) {
+        double[] w = p.bat().clone();
+        double boundary = phase[0] * Math.pow(tempo, 0.8);
+        w[0] *= Math.pow(tempo, -0.6);
+        w[4] *= boundary;
+        w[5] *= boundary;
+
+        double total = 0;
+        for (double v : w) total += v;
+        double r = rnd.nextDouble() * total;
+        double cumulative = 0;
+        for (int i = 0; i < w.length; i++) {
+            cumulative += w[i];
+            if (r < cumulative) return BAT_RUNS[i];
+        }
+        return 0;
     }
 
     private NewBall build(String matchId, InningsState s, int over, int ballSlot, int runs, int extras,
@@ -201,16 +260,6 @@ public class BallGenerator {
                           String batsman, String bowler, String commentary) {
         return new NewBall(matchId, s.innings, over, ballSlot, runs, extras, extraType,
                 wicket, wicketType, fielder, batsman, bowler, commentary, legal);
-    }
-
-    private int batRuns(ThreadLocalRandom rnd) {
-        double r = rnd.nextDouble() * 100.0;
-        if (r < 38.0) return 0;
-        if (r < 68.0) return 1;
-        if (r < 77.0) return 2;
-        if (r < 78.5) return 3;
-        if (r < 91.5) return 4;
-        return 6;
     }
 
     private int pick(ThreadLocalRandom rnd, int... options) {
@@ -226,21 +275,21 @@ public class BallGenerator {
         return "STUMPED";
     }
 
-    /** Stumpings are always by the wicketkeeper; catches are occasionally caught-and-bowled. */
-    private String fielderFor(String type, int innings, String bowler, ThreadLocalRandom rnd) {
-        String[] fielding = fieldingTeam(innings);
+    /** Stumpings are by the wicketkeeper; catches are occasionally caught-and-bowled. */
+    private String fielderFor(String type, InningsState s, String bowler, ThreadLocalRandom rnd) {
+        List<String> fielding = s.bowlingSquad.players();
         return switch (type) {
-            case "STUMPED" -> fieldingKeeper(innings);
+            case "STUMPED" -> s.bowlingSquad.keeper();
             case "CAUGHT" -> rnd.nextInt(100) < 10 ? bowler : randomExcluding(fielding, bowler, rnd);
             case "RUN_OUT" -> randomExcluding(fielding, bowler, rnd);
             default -> null;
         };
     }
 
-    private String randomExcluding(String[] pool, String excluded, ThreadLocalRandom rnd) {
+    private String randomExcluding(List<String> pool, String excluded, ThreadLocalRandom rnd) {
         String pick;
         do {
-            pick = pool[rnd.nextInt(pool.length)];
+            pick = pool.get(rnd.nextInt(pool.size()));
         } while (pick.equals(excluded));
         return pick;
     }
