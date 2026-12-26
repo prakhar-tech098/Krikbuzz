@@ -33,7 +33,7 @@ public class DatabaseAvailableCondition implements ExecutionCondition {
         );
 
         String user = env("TEST_DB_USERNAME", "postgres");
-        String password = env("TEST_DB_PASSWORD", "");
+        String password = env("TEST_DB_PASSWORD", "@Prakhar19");
 
         try {
             DriverManager.setLoginTimeout(3);
