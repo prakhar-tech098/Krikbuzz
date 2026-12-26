@@ -1,5 +1,6 @@
 package com.krikbuzz.backend.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.krikbuzz.backend.match.MatchFormat;
 import com.krikbuzz.backend.match.MatchStatus;
 import jakarta.persistence.Column;
@@ -71,8 +72,23 @@ public class Match {
     /** True when the built-in simulator drives this match. */
     private Boolean simulated;
 
-    /** Highest ball sequence ever issued for this match; never reset, so seq stays monotonic across resets. */
+    /** Highest ball sequence ever issued for this match; never reset, so seq stays monotonic across cycles. */
     private Long seqCounter;
+
+    /** The matchCycleId of the match currently being played (the public id stays "demo"). */
+    @Column(length = 64)
+    private String activeCycleId;
+
+    /** Ordinal of the active cycle (1, 2, 3, ...). */
+    private Long cycleNumber;
+
+    /** Simulator lease: only the instance that holds it generates deliveries. */
+    @JsonIgnore
+    @Column(length = 64)
+    private String simulatorOwner;
+
+    @JsonIgnore
+    private LocalDateTime simulatorLeaseUntil;
 
     private LocalDateTime startedAt;
 
@@ -88,7 +104,7 @@ public class Match {
         }
     }
 
-    /** Returns this match to a pristine, not-yet-started state in the given format. */
+    /** Returns this match to a pristine, not-yet-started state in the given format (cycle fields untouched). */
     public void resetToUpcoming(MatchFormat newFormat) {
         this.format = newFormat;
         this.oversPerInnings = newFormat.oversPerInnings();

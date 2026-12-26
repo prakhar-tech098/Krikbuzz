@@ -9,6 +9,7 @@ import com.krikbuzz.backend.entity.User;
 import com.krikbuzz.backend.exception.ApiException;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
 import com.krikbuzz.backend.match.InningsRepository;
+import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.match.MatchFormat;
 import com.krikbuzz.backend.match.MatchLifecycleService;
 import com.krikbuzz.backend.match.MatchStatus;
@@ -68,8 +69,7 @@ public class PredictionService {
 
     /**
      * Locks the match row (the same lock BallService.recordBall takes), so a prediction and the first
-     * delivery of its over are strictly ordered: either the ball is already committed (rejected) or the
-     * prediction commits first.
+     * delivery of its over are strictly ordered. Predictions always belong to the ACTIVE match cycle.
      */
     @Transactional
     public PredictionResponse submit(String matchId, String email, PredictionRequest request) {
@@ -81,6 +81,10 @@ public class PredictionService {
 
         Match match = matchRepository.findByIdForUpdate(matchId)
                 .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
+        String cycleId = match.getActiveCycleId();
+        if (cycleId == null) {
+            throw new ApiException(HttpStatus.CONFLICT, "No match is active yet");
+        }
         MatchFormat format = MatchLifecycleService.formatOf(match);
         MatchStatus status = MatchStatus.valueOf(match.getStatus());
 
@@ -106,18 +110,19 @@ public class PredictionService {
             throw new ApiException(HttpStatus.CONFLICT, "Predictions are only open for innings " + openInnings);
         }
 
-        if (ballRepository.existsByMatchIdAndInningsAndOverNumberGreaterThanEqual(matchId, innings, over)) {
+        if (ballRepository.existsByMatchCycleIdAndInningsAndOverNumberGreaterThanEqual(cycleId, innings, over)) {
             throw new ApiException(HttpStatus.CONFLICT, "Predictions are closed: this over has already started");
         }
 
-        if (predictionRepository.existsByUser_IdAndMatchIdAndInningsAndOverNumber(
-                user.getId(), matchId, innings, over)) {
+        if (predictionRepository.existsByUser_IdAndMatchCycleIdAndInningsAndOverNumber(
+                user.getId(), cycleId, innings, over)) {
             throw new ApiException(HttpStatus.CONFLICT, "You have already predicted this over");
         }
 
         Prediction prediction = Prediction.builder()
                 .user(user)
                 .matchId(matchId)
+                .matchCycleId(cycleId)
                 .innings(innings)
                 .overNumber(over)
                 .bucket(bucket)
@@ -130,13 +135,14 @@ public class PredictionService {
         }
     }
 
+    /** The caller's predictions for the ACTIVE match cycle only. */
     @Transactional(readOnly = true)
     public List<PredictionResponse> getMyPredictions(String matchId, String email) {
-        if (!matchRepository.existsById(matchId)) {
-            throw new ResourceNotFoundException("Match not found: " + matchId);
-        }
+        Match match = matchRepository.findById(matchId)
+                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
         User user = findUser(email);
-        return predictionRepository.findByUser_IdAndMatchIdOrderByInningsAscOverNumberAsc(user.getId(), matchId)
+        String cycleId = match.getActiveCycleId() == null ? MatchCycleResolver.NO_CYCLE : match.getActiveCycleId();
+        return predictionRepository.findByUser_IdAndMatchCycleIdOrderByInningsAscOverNumberAsc(user.getId(), cycleId)
                 .stream()
                 .map(PredictionResponse::from)
                 .toList();
@@ -154,12 +160,12 @@ public class PredictionService {
         try {
             requiresNew.executeWithoutResult(status -> {
                 if (isOverCompleted(ball)) {
-                    scorePending(ball.getMatchId(), ball.getInnings(), ball.getOverNumber());
+                    scorePending(ball.getMatchCycleId(), ball.getInnings(), ball.getOverNumber());
                 }
             });
         } catch (Exception ex) {
-            log.error("Prediction scoring failed for match {} innings {} over {}; will retry on next completed over",
-                    ball.getMatchId(), ball.getInnings(), ball.getOverNumber(), ex);
+            log.error("Prediction scoring failed for cycle {} innings {} over {}; will retry on next completed over",
+                    ball.getMatchCycleId(), ball.getInnings(), ball.getOverNumber(), ex);
         }
     }
 
@@ -168,22 +174,22 @@ public class PredictionService {
         if (Boolean.TRUE.equals(ball.getLegalDelivery()) && ball.getBallNumber() == 6) {
             return true;
         }
-        return inningsRepository.findByMatchIdAndInningsNumber(ball.getMatchId(), ball.getInnings())
+        return inningsRepository.findByMatchCycleIdAndInningsNumber(ball.getMatchCycleId(), ball.getInnings())
                 .map(i -> Boolean.TRUE.equals(i.getCompleted()))
                 .orElse(false);
     }
 
-    /** Must run inside a transaction. Idempotent: only PENDING rows are touched, and they are row-locked. */
-    private void scorePending(String matchId, int innings, int completedOver) {
+    /** Must run inside a transaction. Idempotent: only PENDING rows of ONE cycle are touched, and they are row-locked. */
+    private void scorePending(String cycleId, int innings, int completedOver) {
         List<Prediction> pending = predictionRepository.findForScoring(
-                matchId, innings, completedOver, Prediction.Status.PENDING);
+                cycleId, innings, completedOver, Prediction.Status.PENDING);
         if (pending.isEmpty()) {
             return;
         }
 
         Set<Integer> overs = pending.stream().map(Prediction::getOverNumber).collect(Collectors.toSet());
         Map<Integer, Long> runsByOver = new HashMap<>();
-        for (OverRuns row : ballRepository.runsByOver(matchId, innings, overs)) {
+        for (OverRuns row : ballRepository.runsByOver(cycleId, innings, overs)) {
             runsByOver.put(row.getOverNumber(), row.getTotalRuns().longValue());
         }
 
@@ -195,8 +201,8 @@ public class PredictionService {
             prediction.setPoints(pointsFor(prediction.getBucket(), bucketOf(actualRuns)));
             prediction.setStatus(Prediction.Status.SCORED);
         }
-        log.info("Scored {} prediction(s) for match {} innings {} up to over {}",
-                pending.size(), matchId, innings, completedOver);
+        log.info("Scored {} prediction(s) for cycle {} innings {} up to over {}",
+                pending.size(), cycleId, innings, completedOver);
     }
 
     static String bucketOf(long runs) {

@@ -2,6 +2,7 @@ import { AlertCircle, Coffee, Loader2, Wifi, WifiOff } from 'lucide-react';
 import ResultBanner from './ResultBanner.jsx';
 import { chipClasses, chipLabel } from './Scoreboard.jsx';
 import { fmtNumber, ordinal, teamCode } from '../utils/scorecard.js';
+import WicketAlertButton from './WicketAlertButton.jsx';
 
 const CONNECTION_LABEL = {
   live: 'Connected',
@@ -101,10 +102,13 @@ export default function MatchHeader({ match, scorecard, status, balls, loading, 
             </span>
           )}
         </div>
-        <span className={`inline-flex items-center gap-1.5 text-xs ${connected ? 'text-live' : 'text-gold'}`} role="status">
-          {connected ? <Wifi size={14} aria-hidden="true" /> : <WifiOff size={14} aria-hidden="true" />}
-          {CONNECTION_LABEL[status] ?? status}
-        </span>
+        <div className="flex items-center gap-2.5">
+          <WicketAlertButton matchId={match?.id} />
+          <span className={`inline-flex items-center gap-1.5 text-xs ${connected ? 'text-live' : 'text-gold'}`} role="status">
+            {connected ? <Wifi size={14} aria-hidden="true" /> : <WifiOff size={14} aria-hidden="true" />}
+            {CONNECTION_LABEL[status] ?? status}
+          </span>
+        </div>
       </div>
 
       {match && (

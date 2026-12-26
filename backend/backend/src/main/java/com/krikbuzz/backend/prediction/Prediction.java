@@ -27,9 +27,12 @@ import java.time.LocalDateTime;
 @Table(
         name = "predictions",
         uniqueConstraints = @UniqueConstraint(
-                name = "uk_predictions_user_match_innings_over",
-                columnNames = {"user_id", "match_id", "innings", "over_number"}),
-        indexes = @Index(name = "idx_predictions_match_innings_status", columnList = "match_id, innings, status")
+                name = "uk_predictions_user_cycle_innings_over",
+                columnNames = {"user_id", "match_cycle_id", "innings", "over_number"}),
+        indexes = {
+                @Index(name = "idx_predictions_match_innings_status", columnList = "match_id, innings, status"),
+                @Index(name = "idx_predictions_cycle_innings_status", columnList = "match_cycle_id, innings, status")
+        }
 )
 @Getter
 @Setter
@@ -52,6 +55,10 @@ public class Prediction {
 
     @Column(name = "match_id", nullable = false, length = 64)
     private String matchId;
+
+    /** Predictions, scoring and the leaderboard are all isolated per match cycle. */
+    @Column(name = "match_cycle_id", length = 64)
+    private String matchCycleId;
 
     @Column(name = "innings", nullable = false)
     private Integer innings;

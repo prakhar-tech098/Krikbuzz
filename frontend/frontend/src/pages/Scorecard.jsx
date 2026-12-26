@@ -25,18 +25,22 @@ const TABS = [
   { id: 'ask', label: 'Ask AI', icon: Bot },
 ];
 
+const FINISHED = ['COMPLETED', 'ABANDONED', 'NO_RESULT'];
+
 export default function Scorecard() {
   const [tab, setTab] = useState('scorecard'); // the scorecard is always the first screen
   const [match, setMatch] = useState(null);
   const [scoreboard, setScoreboard] = useState(null);
   const [scoreboardError, setScoreboardError] = useState(null);
 
+  const cycleId = match?.activeCycleId ?? null;
+
   const { balls, status, loading, error, chatMessages, ballTick, overTick, lastBall, matchUpdate, stateTick } =
-    useMatchSocket(MATCH_ID);
+    useMatchSocket(MATCH_ID, cycleId);
   const sc = useScorecard(MATCH_ID, balls, status, stateTick);
   const { latest, viewed } = sc;
 
-  // ----- match (status, format, toss, target, winner, result) -----
+  // ----- match (status, format, toss, target, winner, result, active cycle) -----
   const loadMatch = useCallback(() => {
     matchApi
       .getMatch()
@@ -51,10 +55,10 @@ export default function Scorecard() {
   }, [loadMatch]);
 
   useEffect(() => {
-    if (status === 'live') loadMatch(); // reconnect recovery
+    if (status === 'live') loadMatch(); // reconnect recovery (also picks up a missed new match)
   }, [status, loadMatch]);
 
-  // Lifecycle frames (toss, innings start/break, completion, result) update the match immediately.
+  // Lifecycle frames (toss, innings start/break, match_completed, new_match) update the match immediately.
   useEffect(() => {
     if (matchUpdate?.match) setMatch((prev) => ({ ...(prev ?? {}), ...matchUpdate.match }));
   }, [matchUpdate]);
@@ -94,8 +98,15 @@ export default function Scorecard() {
     if (ballTick > 0 || stateTick > 0) refreshScoreboard();
   }, [ballTick, stateTick, refreshScoreboard]);
 
+  // A new match starts at 0/0: drop the previous match's scoreboard immediately.
+  useEffect(() => {
+    setScoreboard(null);
+    refreshScoreboard();
+  }, [cycleId, refreshScoreboard]);
+
   const liveInnings = match?.status === 'LIVE' ? match.currentInnings : null;
   const notStarted = latest && latest.innings === 0;
+  const panelKey = cycleId ?? 'pending'; // remounts the panels, so predictions, leaderboard and chat start fresh
 
   return (
     <div className="min-h-screen pb-10">
@@ -110,6 +121,13 @@ export default function Scorecard() {
           loading={sc.loading}
           error={sc.error}
         />
+
+        {match && FINISHED.includes(match.status) && (
+          <p className="flex items-center justify-center gap-2 text-center text-xs text-slate-400" role="status">
+            <Loader2 className="animate-spin" size={14} aria-hidden="true" />
+            Next match starting shortly…
+          </p>
+        )}
 
         <div
           role="tablist"
@@ -200,9 +218,11 @@ export default function Scorecard() {
             </div>
           )}
 
-          {tab === 'predictions' && <PredictionPanel match={match} lastBall={lastBall} overTick={overTick} />}
-          {tab === 'leaderboard' && <Leaderboard overTick={overTick} />}
-          {tab === 'chat' && <ChatPanel liveMessages={chatMessages} />}
+          {tab === 'predictions' && (
+            <PredictionPanel key={`p-${panelKey}`} match={match} lastBall={lastBall} overTick={overTick} />
+          )}
+          {tab === 'leaderboard' && <Leaderboard key={`l-${panelKey}`} overTick={overTick} />}
+          {tab === 'chat' && <ChatPanel key={`c-${panelKey}`} liveMessages={chatMessages} />}
           {tab === 'ask' && <AskMatch />}
         </div>
       </main>

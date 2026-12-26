@@ -2,6 +2,7 @@ package com.krikbuzz.backend.ball;
 
 import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
+import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.match.MatchLifecycleService;
 import com.krikbuzz.backend.repository.MatchRepository;
 import lombok.RequiredArgsConstructor;
@@ -39,11 +40,12 @@ public class BallService {
     private final BallRepository ballRepository;
     private final MatchRepository matchRepository;
     private final MatchLifecycleService lifecycle;
+    private final MatchCycleResolver cycleResolver;
     private final ApplicationEventPublisher eventPublisher;
 
     /**
      * One transaction, under the match row lock: validate the match accepts deliveries, allocate seq,
-     * save the ball, update innings totals and (if the innings or match ends) the match state.
+     * save the ball in the active cycle, update innings totals and (if the innings or match ends) the match state.
      * The ball event is published before any state event so clients see the last ball first.
      */
     @Transactional
@@ -53,13 +55,14 @@ public class BallService {
 
         lifecycle.assertAcceptingDeliveries(match, in.innings());
 
-        // Monotonic across admin resets: never reuse a seq that clients may already have seen.
+        // Monotonic across cycles and resets: a seq a client may already have seen is never reused.
         long issued = match.getSeqCounter() == null ? 0L : match.getSeqCounter();
         long nextSeq = Math.max(issued, ballRepository.findMaxSeq(in.matchId())) + 1;
         match.setSeqCounter(nextSeq);
 
         Ball ball = Ball.builder()
                 .matchId(in.matchId())
+                .matchCycleId(match.getActiveCycleId())
                 .seq(nextSeq)
                 .innings(in.innings())
                 .overNumber(in.overNumber())
@@ -82,30 +85,34 @@ public class BallService {
         return saved;
     }
 
+    /** Replay: only balls of the ACTIVE cycle, so deliveries of an earlier match never reach a new one. */
     @Transactional(readOnly = true)
     public List<Ball> getBallsAfter(String matchId, long since) {
-        return ballRepository.findByMatchIdAndSeqGreaterThanOrderBySeqAsc(matchId, since);
+        return ballRepository.findByMatchCycleIdAndSeqGreaterThanOrderBySeqAsc(
+                cycleResolver.activeCycleId(matchId), since);
     }
 
     @Transactional(readOnly = true)
     public List<Ball> getBallsAfter(String matchId, long since, int limit) {
-        return ballRepository.findByMatchIdAndSeqGreaterThanOrderBySeqAsc(matchId, since, PageRequest.of(0, limit));
+        return ballRepository.findByMatchCycleIdAndSeqGreaterThanOrderBySeqAsc(
+                cycleResolver.activeCycleId(matchId), since, PageRequest.of(0, limit));
     }
 
-    /** The most recent {@code limit} balls, in ascending sequence order. */
+    /** The most recent {@code limit} balls of the active cycle, in ascending sequence order. */
     @Transactional(readOnly = true)
     public List<Ball> getLastBalls(String matchId, int limit) {
-        List<Ball> newestFirst = new ArrayList<>(
-                ballRepository.findByMatchIdOrderBySeqDesc(matchId, PageRequest.of(0, limit)));
+        List<Ball> newestFirst = new ArrayList<>(ballRepository.findByMatchCycleIdOrderBySeqDesc(
+                cycleResolver.activeCycleId(matchId), PageRequest.of(0, limit)));
         Collections.reverse(newestFirst);
         return newestFirst;
     }
 
     @Transactional(readOnly = true)
     public List<Ball> getInningsBalls(String matchId, int innings) {
-        return ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, innings);
+        return ballRepository.findByMatchCycleIdAndInningsOrderBySeqAsc(cycleResolver.activeCycleId(matchId), innings);
     }
 
+    /** Last sequence number ever issued for the match (across cycles). */
     @Transactional(readOnly = true)
     public long getLastSeq(String matchId) {
         return ballRepository.findMaxSeq(matchId);
@@ -113,6 +120,6 @@ public class BallService {
 
     @Transactional(readOnly = true)
     public Integer getLatestInnings(String matchId) {
-        return ballRepository.findMaxInnings(matchId);
+        return ballRepository.findMaxInnings(cycleResolver.activeCycleId(matchId));
     }
 }

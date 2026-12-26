@@ -6,6 +6,7 @@ import com.krikbuzz.backend.ball.Ball;
 import com.krikbuzz.backend.ball.BallRepository;
 import com.krikbuzz.backend.ball.BallRepository.BatterRow;
 import com.krikbuzz.backend.entity.Match;
+import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.match.ScoreboardService;
 import com.krikbuzz.backend.match.ScoreboardService.Scoreboard;
 import com.krikbuzz.backend.service.MatchService;
@@ -28,8 +29,9 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * All statistics are computed here from PostgreSQL inside one repeatable-read snapshot. Gemini only
- * phrases verified facts; questions outside the supported topics are refused without calling Gemini.
+ * All statistics are computed here from PostgreSQL inside one repeatable-read snapshot, for the ACTIVE match
+ * cycle only. Gemini only phrases verified facts; questions outside the supported topics are refused
+ * without calling Gemini.
  */
 @Service
 public class AskMatchService {
@@ -160,14 +162,15 @@ public class AskMatchService {
 
     private Facts buildFacts(String matchId) {
         Match match = matchService.getMatchById(matchId);
+        String cycleId = match.getActiveCycleId() == null ? MatchCycleResolver.NO_CYCLE : match.getActiveCycleId();
         Scoreboard sb = scoreboardService.getScoreboard(matchId);
         int innings = sb.innings();
 
-        List<BatterLine> topScorers = ballRepository.batterStats(matchId, innings, PageRequest.of(0, 3)).stream()
+        List<BatterLine> topScorers = ballRepository.batterStats(cycleId, innings, PageRequest.of(0, 3)).stream()
                 .map(this::toBatterLine)
                 .toList();
 
-        List<WicketLine> wickets = ballRepository.findByMatchIdAndInningsAndWicketTrueOrderBySeqAsc(matchId, innings)
+        List<WicketLine> wickets = ballRepository.findByMatchCycleIdAndInningsAndWicketTrueOrderBySeqAsc(cycleId, innings)
                 .stream()
                 .map(b -> new WicketLine(b.getBatsman(), b.getWicketType(), b.getBowler(), overLabel(b)))
                 .toList();
@@ -176,18 +179,18 @@ public class AskMatchService {
         if (sb.legalBalls() >= 6) {
             int overIndex = sb.legalBalls() / 6 - 1;
             List<Ball> balls = ballRepository
-                    .findByMatchIdAndInningsAndOverNumberOrderBySeqAsc(matchId, innings, overIndex);
+                    .findByMatchCycleIdAndInningsAndOverNumberOrderBySeqAsc(cycleId, innings, overIndex);
             long runs = balls.stream().mapToLong(b -> (long) b.getRuns() + b.getExtras()).sum();
             long wicketCount = balls.stream().filter(b -> Boolean.TRUE.equals(b.getWicket())).count();
             lastOver = new OverSummary(overIndex + 1, runs, wicketCount,
                     balls.stream().map(this::toDelivery).toList());
         }
 
-        List<Ball> recentDesc = ballRepository.findByMatchIdOrderBySeqDesc(matchId, PageRequest.of(0, 6));
+        List<Ball> recentDesc = ballRepository.findByMatchCycleIdOrderBySeqDesc(cycleId, PageRequest.of(0, 6));
         List<Ball> recent = new ArrayList<>(recentDesc);
         Collections.reverse(recent);
 
-        long recorded = ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, innings).size();
+        long recorded = ballRepository.findByMatchCycleIdAndInningsOrderBySeqAsc(cycleId, innings).size();
 
         return new Facts(matchId, match.getTeamA(), match.getTeamB(), match.getStatus(), innings,
                 sb.runs(), sb.wickets(), sb.overs(), sb.legalBalls(), sb.extras(), sb.runRate(),

@@ -1,6 +1,8 @@
 package com.krikbuzz.backend.leaderboard;
 
+import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.leaderboard.LeaderboardResponse.Entry;
+import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.prediction.PredictionRepository;
 import com.krikbuzz.backend.prediction.PredictionRepository.LeaderboardRow;
 import com.krikbuzz.backend.service.MatchService;
@@ -24,11 +26,13 @@ public class LeaderboardService {
     private final PredictionRepository predictionRepository;
     private final MatchService matchService;
 
+    /** The leaderboard of the ACTIVE match cycle only; earlier cycles stay in the database as history. */
     @Transactional(readOnly = true)
     public LeaderboardResponse getLeaderboard(String matchId) {
-        matchService.getMatchById(matchId);
+        Match match = matchService.getMatchById(matchId);
+        String cycleId = match.getActiveCycleId() == null ? MatchCycleResolver.NO_CYCLE : match.getActiveCycleId();
 
-        List<LeaderboardRow> rows = predictionRepository.leaderboardRows(matchId).stream()
+        List<LeaderboardRow> rows = predictionRepository.leaderboardRows(cycleId).stream()
                 .sorted(RANKING)
                 .toList();
 

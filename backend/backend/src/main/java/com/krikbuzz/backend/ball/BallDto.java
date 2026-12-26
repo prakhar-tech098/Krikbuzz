@@ -1,7 +1,10 @@
 package com.krikbuzz.backend.ball;
 
+import java.time.ZoneId;
+
 public record BallDto(
         String type,
+        String matchCycleId,
         long seq,
         int innings,
         int over,
@@ -16,12 +19,17 @@ public record BallDto(
         String bowler,
         boolean legalDelivery,
         String commentary,
-        String aiCommentary
+        String aiCommentary,
+        long createdAtMs
 ) {
 
     public static BallDto from(Ball b) {
+        long createdAtMs = b.getCreatedAt() == null
+                ? 0L
+                : b.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         return new BallDto(
                 "ball",
+                b.getMatchCycleId(),
                 b.getSeq(),
                 b.getInnings(),
                 b.getOverNumber(),
@@ -36,6 +44,7 @@ public record BallDto(
                 b.getBowler(),
                 Boolean.TRUE.equals(b.getLegalDelivery()),
                 b.getCommentary(),
-                b.getAiCommentary());
+                b.getAiCommentary(),
+                createdAtMs);
     }
 }

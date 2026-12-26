@@ -32,7 +32,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Builds a full scorecard purely from the stored deliveries of one innings, inside a single
+ * Builds a full scorecard purely from the stored deliveries of one innings of one match cycle, inside a single
  * repeatable-read snapshot.
  *
  * Rules: wides are not balls faced; wides and no-balls are not legal deliveries; byes and leg-byes are
@@ -95,16 +95,30 @@ public class ScorecardService {
         this.snapshotTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
-    /** @param inningsParam innings number to show, or null for the latest innings that exists */
+    /** Scorecard of the ACTIVE match cycle. @param inningsParam innings number, or null for the latest. */
     public ScorecardResponse getScorecard(String matchId, Integer inningsParam) {
-        return snapshotTx.execute(status -> build(matchId, inningsParam));
+        return snapshotTx.execute(status -> {
+            Match match = matchRepository.findById(matchId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
+            return build(match, match.getActiveCycleId(), inningsParam);
+        });
     }
 
-    private ScorecardResponse build(String matchId, Integer inningsParam) {
-        Match match = matchRepository.findById(matchId)
-                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + matchId));
+    /** Every innings scorecard of one cycle (stored as the cycle's final scorecard). */
+    public List<ScorecardResponse> getCycleScorecards(Match match, String cycleId) {
+        return snapshotTx.execute(status -> {
+            List<ScorecardResponse> out = new ArrayList<>();
+            for (Innings innings : inningsRepository.findByMatchCycleIdOrderByInningsNumberAsc(cycleId)) {
+                out.add(build(match, cycleId, innings.getInningsNumber()));
+            }
+            return out;
+        });
+    }
+
+    private ScorecardResponse build(Match match, String cycleId, Integer inningsParam) {
+        String matchId = match.getId();
         MatchFormat format = MatchLifecycleService.formatOf(match);
-        List<Innings> allInnings = inningsRepository.findByMatchIdOrderByInningsNumberAsc(matchId);
+        List<Innings> allInnings = inningsRepository.findByMatchCycleIdOrderByInningsNumberAsc(cycleId);
         long lastSeq = ballRepository.findMaxSeq(matchId);
         List<InningsSummary> inningsList = allInnings.stream().map(ScorecardService::summary).toList();
 
@@ -112,7 +126,7 @@ public class ScorecardService {
             if (inningsParam != null) {
                 throw new ResourceNotFoundException("Innings not found: " + inningsParam);
             }
-            return new ScorecardResponse(matchId, match.getStatus(), 0, 0, null, null, 0, 0, "0.0",
+            return new ScorecardResponse(matchId, cycleId, match.getStatus(), 0, 0, null, null, 0, 0, "0.0",
                     rate(0, 0, 6), 0, 0, false, false, null, null, format.oversPerInnings(), lastSeq,
                     null, null, new ExtrasBreakdown(0, 0, 0, 0, 0), List.of(), List.of(), List.of(), inningsList);
         }
@@ -124,7 +138,7 @@ public class ScorecardService {
                 .findFirst()
                 .orElseThrow(() -> new ResourceNotFoundException("Innings not found: " + number));
 
-        List<Ball> balls = ballRepository.findByMatchIdAndInningsOrderBySeqAsc(matchId, number);
+        List<Ball> balls = ballRepository.findByMatchCycleIdAndInningsOrderBySeqAsc(cycleId, number);
 
         // ----- aggregate every delivery once -----
         Map<String, BatterAgg> batters = new HashMap<>();
@@ -244,6 +258,7 @@ public class ScorecardService {
 
         return new ScorecardResponse(
                 matchId,
+                cycleId,
                 match.getStatus(),
                 number,
                 latestInnings,

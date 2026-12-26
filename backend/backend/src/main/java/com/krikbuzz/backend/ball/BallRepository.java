@@ -38,27 +38,28 @@ public interface BallRepository extends JpaRepository<Ball, Long> {
         Number getBalls();
     }
 
-    List<Ball> findByMatchIdAndSeqGreaterThanOrderBySeqAsc(String matchId, Long seq);
+    // ---- everything below is scoped to ONE match cycle ----
 
-    List<Ball> findByMatchIdAndSeqGreaterThanOrderBySeqAsc(String matchId, Long seq, Pageable pageable);
+    List<Ball> findByMatchCycleIdAndSeqGreaterThanOrderBySeqAsc(String matchCycleId, Long seq);
 
-    List<Ball> findByMatchIdAndInningsOrderBySeqAsc(String matchId, Integer innings);
+    List<Ball> findByMatchCycleIdAndSeqGreaterThanOrderBySeqAsc(String matchCycleId, Long seq, Pageable pageable);
+
+    List<Ball> findByMatchCycleIdAndInningsOrderBySeqAsc(String matchCycleId, Integer innings);
 
     /** Newest first; callers pass a PageRequest to cap the size. */
-    List<Ball> findByMatchIdOrderBySeqDesc(String matchId, Pageable pageable);
+    List<Ball> findByMatchCycleIdOrderBySeqDesc(String matchCycleId, Pageable pageable);
 
-    List<Ball> findByMatchIdAndInningsAndWicketTrueOrderBySeqAsc(String matchId, Integer innings);
+    List<Ball> findByMatchCycleIdAndInningsAndWicketTrueOrderBySeqAsc(String matchCycleId, Integer innings);
 
-    List<Ball> findByMatchIdAndInningsAndOverNumberOrderBySeqAsc(String matchId, Integer innings, Integer overNumber);
+    List<Ball> findByMatchCycleIdAndInningsAndOverNumberOrderBySeqAsc(String matchCycleId, Integer innings,
+                                                                      Integer overNumber);
 
-    /** True once any delivery of the given over (or a later over) exists in that innings. */
-    boolean existsByMatchIdAndInningsAndOverNumberGreaterThanEqual(String matchId, Integer innings, Integer overNumber);
+    /** True once any delivery of the given over (or a later over) exists in that innings of the cycle. */
+    boolean existsByMatchCycleIdAndInningsAndOverNumberGreaterThanEqual(String matchCycleId, Integer innings,
+                                                                        Integer overNumber);
 
-    @Query("select coalesce(max(b.seq), 0L) from Ball b where b.matchId = :matchId")
-    Long findMaxSeq(@Param("matchId") String matchId);
-
-    @Query("select max(b.innings) from Ball b where b.matchId = :matchId")
-    Integer findMaxInnings(@Param("matchId") String matchId);
+    @Query("select max(b.innings) from Ball b where b.matchCycleId = :cycleId")
+    Integer findMaxInnings(@Param("cycleId") String cycleId);
 
     @Query("""
             select coalesce(sum(b.runs), 0L) as batRuns,
@@ -66,19 +67,19 @@ public interface BallRepository extends JpaRepository<Ball, Long> {
                    coalesce(sum(case when b.wicket = true then 1L else 0L end), 0L) as wickets,
                    coalesce(sum(case when b.legalDelivery = true then 1L else 0L end), 0L) as legalBalls
             from Ball b
-            where b.matchId = :matchId and b.innings = :innings
+            where b.matchCycleId = :cycleId and b.innings = :innings
             """)
-    InningsTotals totals(@Param("matchId") String matchId, @Param("innings") Integer innings);
+    InningsTotals totals(@Param("cycleId") String cycleId, @Param("innings") Integer innings);
 
     /** Total runs (bat + all extras, including wides and no-balls) per over, in one query. */
     @Query("""
             select b.overNumber as overNumber,
                    coalesce(sum(b.runs + b.extras), 0L) as totalRuns
             from Ball b
-            where b.matchId = :matchId and b.innings = :innings and b.overNumber in :overs
+            where b.matchCycleId = :cycleId and b.innings = :innings and b.overNumber in :overs
             group by b.overNumber
             """)
-    List<OverRuns> runsByOver(@Param("matchId") String matchId,
+    List<OverRuns> runsByOver(@Param("cycleId") String cycleId,
                               @Param("innings") Integer innings,
                               @Param("overs") Collection<Integer> overs);
 
@@ -88,13 +89,18 @@ public interface BallRepository extends JpaRepository<Ball, Long> {
                    coalesce(sum(b.runs), 0L) as runs,
                    coalesce(sum(case when b.extraType = 'WIDE' then 0L else 1L end), 0L) as balls
             from Ball b
-            where b.matchId = :matchId and b.innings = :innings
+            where b.matchCycleId = :cycleId and b.innings = :innings
             group by b.batsman
             order by sum(b.runs) desc, b.batsman asc
             """)
-    List<BatterRow> batterStats(@Param("matchId") String matchId,
+    List<BatterRow> batterStats(@Param("cycleId") String cycleId,
                                 @Param("innings") Integer innings,
                                 Pageable pageable);
+
+    // ---- match-level (sequence numbers are monotonic across all cycles of a match) ----
+
+    @Query("select coalesce(max(b.seq), 0L) from Ball b where b.matchId = :matchId")
+    Long findMaxSeq(@Param("matchId") String matchId);
 
     /** Compare-and-set: only the first writer wins, which prevents duplicate commentary. */
     @Modifying(clearAutomatically = true)

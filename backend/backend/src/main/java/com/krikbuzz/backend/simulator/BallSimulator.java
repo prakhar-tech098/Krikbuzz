@@ -25,8 +25,11 @@ import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -49,7 +52,12 @@ public class BallSimulator {
     private final long minDelayMs;
     private final long maxDelayMs;
     private final long inningsBreakMs;
-    private final boolean resetLegacyData;
+    private final long restartDelayMinMs;
+    private final long restartDelayMaxMs;
+    private final long leaseTtlMs;
+
+    /** Identifies this JVM in the simulator lease, so two instances can never drive the same match. */
+    private final String instanceId = UUID.randomUUID().toString();
 
     private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread thread = new Thread(runnable, "ball-simulator");
@@ -59,9 +67,12 @@ public class BallSimulator {
 
     private final AtomicBoolean loopActive = new AtomicBoolean(false);
     private volatile InningsState state;
+    private volatile String stateCycleId;
     private volatile boolean running;
     private volatile SimulatorSpeed speed;
     private boolean initialised;
+    private String restartCycleId;
+    private long restartAtMillis;
 
     public BallSimulator(BallService ballService,
                          BallGenerator generator,
@@ -71,10 +82,12 @@ public class BallSimulator {
                          @Value("${simulator.match-id:demo}") String matchId,
                          @Value("${simulator.format:T20}") String format,
                          @Value("${simulator.speed:NORMAL}") String speed,
-                         @Value("${simulator.min-delay-ms:2000}") long minDelayMs,
-                         @Value("${simulator.max-delay-ms:3000}") long maxDelayMs,
-                         @Value("${simulator.innings-break-seconds:15}") long inningsBreakSeconds,
-                         @Value("${simulator.reset-legacy-data:true}") boolean resetLegacyData) {
+                         @Value("${simulator.min-delay-ms:1500}") long minDelayMs,
+                         @Value("${simulator.max-delay-ms:2500}") long maxDelayMs,
+                         @Value("${simulator.innings-break-seconds:2}") long inningsBreakSeconds,
+                         @Value("${simulator.restart-delay-min-ms:2000}") long restartDelayMinMs,
+                         @Value("${simulator.restart-delay-max-ms:5000}") long restartDelayMaxMs,
+                         @Value("${simulator.lease-ttl-ms:8000}") long leaseTtlMs) {
         this.ballService = ballService;
         this.generator = generator;
         this.matchService = matchService;
@@ -86,7 +99,9 @@ public class BallSimulator {
         this.minDelayMs = minDelayMs;
         this.maxDelayMs = Math.max(minDelayMs, maxDelayMs);
         this.inningsBreakMs = TimeUnit.SECONDS.toMillis(inningsBreakSeconds);
-        this.resetLegacyData = resetLegacyData;
+        this.restartDelayMinMs = restartDelayMinMs;
+        this.restartDelayMaxMs = Math.max(restartDelayMinMs, restartDelayMaxMs);
+        this.leaseTtlMs = leaseTtlMs;
     }
 
     // ---------------------------------------------------------------- admin accessors
@@ -99,7 +114,7 @@ public class BallSimulator {
         return enabled;
     }
 
-    /** True while the loop is scheduled (false once the match has finished). */
+    /** True while the loop is scheduled (it only stops when the application stops). */
     public boolean isRunning() {
         return loopActive.get();
     }
@@ -126,17 +141,21 @@ public class BallSimulator {
             return;
         }
         running = true;
-        log.info("Ball simulator starting for match '{}' ({}, speed {})", matchId, format, speed);
-        activate(1000);
+        log.info("Ball simulator starting for match '{}' ({}, speed {}, instance {})",
+                matchId, format, speed, instanceId);
+        activate(500);
     }
 
-    /** After an admin reset the loop (which stopped when the match finished) starts again. */
+    /** A new cycle (automatic restart or admin reset): drop the in-memory innings state of the old one. */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onMatchStateChanged(MatchStateChangedEvent event) {
-        if (enabled && matchId.equals(event.matchId()) && "MATCH_RESET".equals(event.event())) {
+        if (enabled && matchId.equals(event.matchId())
+                && ("MATCH_RESET".equals(event.event()) || "NEW_MATCH".equals(event.event()))) {
             state = null;
+            stateCycleId = null;
+            restartCycleId = null;
             running = true;
-            activate(1000);
+            activate(500);
         }
     }
 
@@ -144,6 +163,11 @@ public class BallSimulator {
     public void stop() {
         running = false;
         executor.shutdownNow();
+        try {
+            lifecycle.releaseSimulatorLease(matchId, instanceId);
+        } catch (RuntimeException ex) {
+            log.debug("Could not release the simulator lease: {}", ex.getMessage());
+        }
     }
 
     // ---------------------------------------------------------------- loop
@@ -168,40 +192,46 @@ public class BallSimulator {
             return;
         }
 
+        long startedNanos = System.nanoTime();
         boolean keepRunning = true;
         long nextDelay = scaled(minDelayMs + ThreadLocalRandom.current().nextLong(maxDelayMs - minDelayMs + 1));
         try {
-            ensureReady();
-            Match match = lifecycle.getMatch(matchId);
-            if (Boolean.FALSE.equals(match.getSimulated())) {
-                log.warn("Match {} is not a simulated match; simulator stopping", matchId);
-                keepRunning = false;
+            if (!lifecycle.acquireSimulatorLease(matchId, instanceId, leaseTtlMs)) {
+                nextDelay = 1000; // another live instance drives this match
             } else {
-                switch (MatchStatus.valueOf(match.getStatus())) {
-                    case UPCOMING -> {
-                        startMatch(match);
-                        nextDelay = scaled(2500);
-                    }
-                    case LIVE -> deliver(match);
-                    case INNINGS_BREAK -> {
-                        maybeStartNextInnings(match);
-                        nextDelay = scaled(1000);
-                    }
-                    default -> {
-                        log.info("Match {} is {}; simulator stopped (no more deliveries will be generated)",
-                                matchId, match.getStatus());
-                        keepRunning = false;
+                ensureReady();
+                Match match = lifecycle.getMatch(matchId);
+                if (Boolean.FALSE.equals(match.getSimulated())) {
+                    log.warn("Match {} is not a simulated match; simulator stopping", matchId);
+                    keepRunning = false;
+                } else {
+                    switch (MatchStatus.valueOf(match.getStatus())) {
+                        case UPCOMING -> {
+                            startMatch(match);
+                            nextDelay = scaled(500);
+                        }
+                        case LIVE -> deliver(match);
+                        case INNINGS_BREAK -> {
+                            maybeStartNextInnings(match);
+                            nextDelay = scaled(500);
+                        }
+                        case COMPLETED, ABANDONED, NO_RESULT -> {
+                            maybeRestart(match);
+                            nextDelay = 250;
+                        }
                     }
                 }
             }
         } catch (Exception ex) {
             log.error("Simulator tick failed; state will be rebuilt from the database", ex);
             state = null;
-            nextDelay = 3000;
+            stateCycleId = null;
+            nextDelay = 2000;
         }
 
         if (keepRunning && running) {
-            schedule(nextDelay);
+            long elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000;
+            schedule(Math.max(10, nextDelay - elapsedMs));
         } else {
             loopActive.set(false);
         }
@@ -220,14 +250,7 @@ public class BallSimulator {
                 log.debug("Demo match initialisation raced with another initialiser: {}", ex.getMessage());
             }
         }
-        if (lifecycle.isLegacy(matchId)) {
-            if (!resetLegacyData) {
-                throw new IllegalStateException("Match " + matchId + " holds pre-lifecycle data. "
-                        + "Run the migration SQL or set simulator.reset-legacy-data=true");
-            }
-            log.warn("Match {} contains legacy endless-innings data; resetting it to a fresh {} match", matchId, format);
-            lifecycle.resetMatchData(matchId, format);
-        }
+        lifecycle.ensureActiveCycle(matchId, format);
         initialised = true;
     }
 
@@ -237,12 +260,15 @@ public class BallSimulator {
         String decision = rnd.nextInt(100) < 60 ? "BAT" : "BOWL";
         lifecycle.startMatch(matchId, tossWinner, decision);
         state = null;
+        stateCycleId = null;
     }
 
     private void deliver(Match match) {
         int current = match.getCurrentInnings();
-        if (state == null || state.innings() != current) {
+        String cycleId = match.getActiveCycleId();
+        if (state == null || state.innings() != current || !Objects.equals(cycleId, stateCycleId)) {
             state = restoreState(match, current);
+            stateCycleId = cycleId;
         }
 
         NewBall delivery = generator.generate(matchId, state);
@@ -273,6 +299,30 @@ public class BallSimulator {
         boolean followOn = lifecycle.isFollowOnAvailable(matchId) && ThreadLocalRandom.current().nextBoolean();
         lifecycle.startNextInnings(matchId, followOn);
         state = null;
+        stateCycleId = null;
+    }
+
+    /**
+     * The match is over: start a completely new cycle 2-5 seconds after it finished (immediately if the
+     * application was down for longer). Keeps the format of the match that just ended.
+     */
+    private void maybeRestart(Match match) {
+        String cycleId = match.getActiveCycleId();
+        long now = System.currentTimeMillis();
+        if (!Objects.equals(cycleId, restartCycleId)) {
+            restartCycleId = cycleId;
+            long completed = match.getCompletedAt() == null
+                    ? now
+                    : match.getCompletedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            restartAtMillis = RestartPolicy.dueAt(completed, now,
+                    RestartPolicy.randomDelayMs(restartDelayMinMs, restartDelayMaxMs));
+        }
+        if (now >= restartAtMillis) {
+            lifecycle.startNewCycle(matchId, MatchLifecycleService.formatOf(match));
+            state = null;
+            stateCycleId = null;
+            restartCycleId = null;
+        }
     }
 
     /** Test cricket only: declare once the side is far enough ahead (checked at the end of an over). */

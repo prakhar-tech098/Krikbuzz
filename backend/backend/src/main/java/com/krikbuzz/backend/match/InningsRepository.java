@@ -9,9 +9,9 @@ import java.util.Optional;
 @Repository
 public interface InningsRepository extends JpaRepository<Innings, Long> {
 
-    List<Innings> findByMatchIdOrderByInningsNumberAsc(String matchId);
+    List<Innings> findByMatchCycleIdOrderByInningsNumberAsc(String matchCycleId);
 
-    Optional<Innings> findByMatchIdAndInningsNumber(String matchId, Integer inningsNumber);
+    Optional<Innings> findByMatchCycleIdAndInningsNumber(String matchCycleId, Integer inningsNumber);
 
-    long countByMatchId(String matchId);
+    long countByMatchCycleId(String matchCycleId);
 }

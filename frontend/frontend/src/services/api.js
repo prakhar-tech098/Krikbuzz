@@ -110,3 +110,15 @@ export const adminApi = {
   simulator: () => http.get('/api/admin/simulator'),
   setSpeed: (mode) => http.post('/api/admin/simulator/speed', null, { params: { mode } }),
 };
+
+export const pushApi = {
+  getPublicKey: () => http.get('/api/push/vapid-public-key'),
+  subscribe: (subscription, id = MATCH_ID) =>
+    http.post('/api/push/subscribe', {
+      matchId: id,
+      endpoint: subscription.endpoint,
+      keys: subscription.keys,
+    }),
+  unsubscribe: (endpoint, id = MATCH_ID) =>
+    http.delete('/api/push/subscribe', { params: { endpoint, matchId: id } }),
+};

@@ -1,7 +1,9 @@
 package com.krikbuzz.backend.chat;
 
+import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.entity.User;
 import com.krikbuzz.backend.exception.ApiException;
+import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.repository.UserRepository;
 import com.krikbuzz.backend.service.MatchService;
 import org.springframework.beans.factory.annotation.Value;
@@ -64,7 +66,8 @@ public class ChatService {
 
     /** Not transactional on purpose: the (possibly remote) moderation call must not hold a DB connection. */
     public ChatMessageResponse send(String matchId, String email, String rawText) {
-        matchService.getMatchById(matchId);
+        Match match = matchService.getMatchById(matchId);
+        String cycleId = match.getActiveCycleId(); // the message belongs to the match being played right now
 
         User user = userRepository.findByEmail(email)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Authenticated user no longer exists"));
@@ -91,6 +94,7 @@ public class ChatService {
             ChatMessage saved = chatRepository.save(ChatMessage.builder()
                     .user(user)
                     .matchId(matchId)
+                    .matchCycleId(cycleId)
                     .text(text)
                     .build());
 
@@ -100,12 +104,14 @@ public class ChatService {
         });
     }
 
+    /** Recent messages of the ACTIVE match cycle only (older cycles stay stored as history). */
     @Transactional(readOnly = true)
     public List<ChatMessageResponse> getRecent(String matchId, int limit) {
-        matchService.getMatchById(matchId);
+        Match match = matchService.getMatchById(matchId);
+        String cycleId = match.getActiveCycleId() == null ? MatchCycleResolver.NO_CYCLE : match.getActiveCycleId();
 
         int size = Math.min(Math.max(limit, 1), MAX_HISTORY);
-        List<ChatMessage> newestFirst = new ArrayList<>(chatRepository.findRecent(matchId, PageRequest.of(0, size)));
+        List<ChatMessage> newestFirst = new ArrayList<>(chatRepository.findRecent(cycleId, PageRequest.of(0, size)));
         Collections.reverse(newestFirst);
         return newestFirst.stream().map(ChatMessageResponse::from).toList();
     }

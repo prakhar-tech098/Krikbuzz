@@ -22,32 +22,32 @@ public interface PredictionRepository extends JpaRepository<Prediction, Long> {
         Number getCorrect();
     }
 
-    boolean existsByUser_IdAndMatchIdAndInningsAndOverNumber(Long userId, String matchId,
-                                                             Integer innings, Integer overNumber);
+    boolean existsByUser_IdAndMatchCycleIdAndInningsAndOverNumber(Long userId, String matchCycleId,
+                                                                  Integer innings, Integer overNumber);
 
-    List<Prediction> findByUser_IdAndMatchIdOrderByInningsAscOverNumberAsc(Long userId, String matchId);
+    List<Prediction> findByUser_IdAndMatchCycleIdOrderByInningsAscOverNumberAsc(Long userId, String matchCycleId);
 
     /** Row-locks matching predictions so concurrent scorers cannot score the same row twice. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             select p from Prediction p
-            where p.matchId = :matchId and p.innings = :innings
+            where p.matchCycleId = :cycleId and p.innings = :innings
               and p.overNumber <= :over and p.status = :status
             """)
-    List<Prediction> findForScoring(@Param("matchId") String matchId,
+    List<Prediction> findForScoring(@Param("cycleId") String cycleId,
                                     @Param("innings") Integer innings,
                                     @Param("over") Integer over,
                                     @Param("status") Prediction.Status status);
 
-    /** One aggregate query; no per-user lookups. */
+    /** One aggregate query for one cycle; no per-user lookups. */
     @Query("""
             select u.id as userId,
                    u.name as name,
                    coalesce(sum(p.points), 0L) as points,
                    coalesce(sum(case when p.points = 10 then 1L else 0L end), 0L) as correct
             from Prediction p join p.user u
-            where p.matchId = :matchId
+            where p.matchCycleId = :cycleId
             group by u.id, u.name
             """)
-    List<LeaderboardRow> leaderboardRows(@Param("matchId") String matchId);
+    List<LeaderboardRow> leaderboardRows(@Param("cycleId") String cycleId);
 }

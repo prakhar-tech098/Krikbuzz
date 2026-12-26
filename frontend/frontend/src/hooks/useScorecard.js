@@ -5,8 +5,9 @@ import { applyBallToScorecard } from '../utils/scorecard.js';
 const RECONCILE_MS = 60000;
 
 /**
- * - `latest`: scorecard of the newest innings; REST snapshot, then live balls from the WebSocket buffer
- *   applied incrementally (de-duplicated by seq). Re-fetched on reconnect, innings change and match-state events.
+ * - `latest`: scorecard of the newest innings of the ACTIVE match cycle; REST snapshot, then live balls from the
+ *   WebSocket buffer applied incrementally (de-duplicated by seq). Re-fetched on reconnect, innings change,
+ *   match-state events and whenever a ball of a different match cycle shows up.
  * - `viewed`: what the tables show: `latest`, or an earlier innings picked in the selector (static, completed).
  */
 export function useScorecard(matchId, balls, socketStatus, stateTick) {
@@ -91,7 +92,8 @@ export function useScorecard(matchId, balls, socketStatus, stateTick) {
 
     let next = latest;
     for (const ball of pending) {
-      if (ball.innings !== next.innings) {
+      const otherCycle = ball.matchCycleId && next.matchCycleId && ball.matchCycleId !== next.matchCycleId;
+      if (otherCycle || ball.innings !== next.innings) {
         refetch();
         return;
       }
@@ -100,7 +102,7 @@ export function useScorecard(matchId, balls, socketStatus, stateTick) {
     setLatest(next);
   }, [balls, latest, loadLatest]);
 
-  // Lifecycle events (innings start/break, completion, declaration, result) -> authoritative snapshot.
+  // Lifecycle events (innings start/break, completion, new match, declaration, result) -> authoritative snapshot.
   useEffect(() => {
     if (stateTick > 0) loadLatest({ silent: true });
   }, [stateTick, loadLatest]);
@@ -126,7 +128,12 @@ export function useScorecard(matchId, balls, socketStatus, stateTick) {
     [latest?.innings],
   );
 
-  // After an admin reset the innings the user was viewing may no longer exist.
+  // A new match cycle: go back to following the live innings.
+  useEffect(() => {
+    setSelected(null);
+  }, [latest?.matchCycleId]);
+
+  // The innings the user was viewing may not exist any more.
   useEffect(() => {
     if (selected !== null && latest && selected > latest.latestInnings) setSelected(null);
   }, [latest, selected]);

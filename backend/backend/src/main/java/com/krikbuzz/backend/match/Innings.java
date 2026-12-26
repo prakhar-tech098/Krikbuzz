@@ -15,11 +15,12 @@ import lombok.Setter;
 
 import java.time.LocalDateTime;
 
-/** One row per innings that actually exists. Totals are maintained in the same transaction as each ball. */
+/** One row per innings that actually exists in a match cycle. Totals are maintained with each ball. */
 @Entity
 @Table(
         name = "innings",
-        uniqueConstraints = @UniqueConstraint(name = "uk_innings_match_number", columnNames = {"match_id", "innings_number"})
+        uniqueConstraints = @UniqueConstraint(name = "uk_innings_cycle_number",
+                columnNames = {"match_cycle_id", "innings_number"})
 )
 @Getter
 @Setter
@@ -34,6 +35,9 @@ public class Innings {
 
     @Column(name = "match_id", nullable = false, length = 64)
     private String matchId;
+
+    @Column(name = "match_cycle_id", length = 64)
+    private String matchCycleId;
 
     @Column(name = "innings_number", nullable = false)
     private Integer inningsNumber;

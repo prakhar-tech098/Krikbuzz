@@ -23,7 +23,10 @@ import java.time.LocalDateTime;
 @Entity
 @Table(
         name = "chat_messages",
-        indexes = @Index(name = "idx_chat_match_id", columnList = "match_id, id")
+        indexes = {
+                @Index(name = "idx_chat_match_id", columnList = "match_id, id"),
+                @Index(name = "idx_chat_cycle_id", columnList = "match_cycle_id, id")
+        }
 )
 @Getter
 @Setter
@@ -42,6 +45,10 @@ public class ChatMessage {
 
     @Column(name = "match_id", nullable = false, length = 64)
     private String matchId;
+
+    /** Chat is isolated per match cycle; old messages stay in the table as history. */
+    @Column(name = "match_cycle_id", length = 64)
+    private String matchCycleId;
 
     @Column(nullable = false, length = 500)
     private String text;

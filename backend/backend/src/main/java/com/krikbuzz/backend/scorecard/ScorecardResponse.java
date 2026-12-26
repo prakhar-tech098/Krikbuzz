@@ -5,6 +5,7 @@ import java.util.List;
 
 public record ScorecardResponse(
         String matchId,
+        String matchCycleId,
         String status,
         int innings,
         int latestInnings,

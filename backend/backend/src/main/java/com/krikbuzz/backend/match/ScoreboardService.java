@@ -2,6 +2,7 @@ package com.krikbuzz.backend.match;
 
 import com.krikbuzz.backend.ball.BallRepository;
 import com.krikbuzz.backend.ball.BallRepository.InningsTotals;
+import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.service.MatchService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -29,14 +30,16 @@ public class ScoreboardService {
     private final BallRepository ballRepository;
     private final MatchService matchService;
 
+    /** Scoreboard of the latest innings of the ACTIVE match cycle (0/0 at the start of a new match). */
     @Transactional(readOnly = true)
     public Scoreboard getScoreboard(String matchId) {
-        matchService.getMatchById(matchId);
+        Match match = matchService.getMatchById(matchId);
+        String cycleId = match.getActiveCycleId() == null ? MatchCycleResolver.NO_CYCLE : match.getActiveCycleId();
 
-        Integer latest = ballRepository.findMaxInnings(matchId);
+        Integer latest = ballRepository.findMaxInnings(cycleId);
         int innings = latest == null ? 1 : latest;
 
-        InningsTotals totals = ballRepository.totals(matchId, innings);
+        InningsTotals totals = ballRepository.totals(cycleId, innings);
         int batRuns = totals.getBatRuns().intValue();
         int extras = totals.getExtras().intValue();
         int wickets = totals.getWickets().intValue();

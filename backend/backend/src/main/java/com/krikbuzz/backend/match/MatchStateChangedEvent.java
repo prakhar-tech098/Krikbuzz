@@ -9,7 +9,7 @@ public record MatchStateChangedEvent(String matchId, String event, Snapshot matc
     public record Snapshot(String id, String teamA, String teamB, String status, String format,
                            Integer currentInnings, Integer inningsLimit, Integer oversPerInnings,
                            Integer target, String winner, String result, String playerOfTheMatch,
-                           String tossWinner, String tossDecision) {
+                           String tossWinner, String tossDecision, String activeCycleId, Long cycleNumber) {
 
         public static Snapshot from(Match m) {
             MatchFormat f = MatchLifecycleService.formatOf(m);
@@ -18,7 +18,7 @@ public record MatchStateChangedEvent(String matchId, String event, Snapshot matc
                     m.getInningsLimit() != null ? m.getInningsLimit() : f.maxInnings(),
                     m.getOversPerInnings() != null || !f.isLimitedOvers() ? m.getOversPerInnings() : f.oversPerInnings(),
                     m.getTarget(), m.getWinner(), m.getResult(), m.getPlayerOfTheMatch(),
-                    m.getTossWinner(), m.getTossDecision());
+                    m.getTossWinner(), m.getTossDecision(), m.getActiveCycleId(), m.getCycleNumber());
         }
     }
 }

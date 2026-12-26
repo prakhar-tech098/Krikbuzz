@@ -21,7 +21,10 @@ import java.time.LocalDateTime;
 @Table(
         name = "balls",
         uniqueConstraints = @UniqueConstraint(name = "uk_balls_match_seq", columnNames = {"match_id", "seq"}),
-        indexes = @Index(name = "idx_balls_match_innings", columnList = "match_id, innings")
+        indexes = {
+                @Index(name = "idx_balls_match_innings", columnList = "match_id, innings"),
+                @Index(name = "idx_balls_cycle_innings", columnList = "match_cycle_id, innings")
+        }
 )
 @Getter
 @Setter
@@ -36,6 +39,10 @@ public class Ball {
 
     @Column(name = "match_id", nullable = false, length = 64)
     private String matchId;
+
+    /** The match cycle this delivery belongs to. seq keeps increasing across cycles of the same match. */
+    @Column(name = "match_cycle_id", length = 64)
+    private String matchCycleId;
 
     @Column(name = "seq", nullable = false)
     private Long seq;
