@@ -4,19 +4,23 @@ import com.krikbuzz.backend.entity.Match;
 import com.krikbuzz.backend.exception.ResourceNotFoundException;
 import com.krikbuzz.backend.match.MatchCycleResolver;
 import com.krikbuzz.backend.match.MatchLifecycleService;
+import com.krikbuzz.backend.match.MatchStateChangedEvent;
 import com.krikbuzz.backend.repository.MatchRepository;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 @Service
-@RequiredArgsConstructor
 public class BallService {
 
     public record NewBall(
@@ -37,52 +41,96 @@ public class BallService {
     ) {
     }
 
+    private record Recorded(Ball ball, Optional<MatchStateChangedEvent> stateEvent) {
+    }
+
     private final BallRepository ballRepository;
     private final MatchRepository matchRepository;
     private final MatchLifecycleService lifecycle;
     private final MatchCycleResolver cycleResolver;
     private final ApplicationEventPublisher eventPublisher;
+    private final TransactionOperations writeTx;
+
+    @Autowired
+    public BallService(BallRepository ballRepository,
+                       MatchRepository matchRepository,
+                       MatchLifecycleService lifecycle,
+                       MatchCycleResolver cycleResolver,
+                       ApplicationEventPublisher eventPublisher,
+                       PlatformTransactionManager transactionManager) {
+        this(ballRepository, matchRepository, lifecycle, cycleResolver, eventPublisher,
+                new TransactionTemplate(transactionManager));
+    }
+
+    /** Package-private constructor for unit tests without a transaction manager. */
+    BallService(BallRepository ballRepository,
+                MatchRepository matchRepository,
+                MatchLifecycleService lifecycle,
+                MatchCycleResolver cycleResolver,
+                ApplicationEventPublisher eventPublisher) {
+        this(ballRepository, matchRepository, lifecycle, cycleResolver, eventPublisher,
+                TransactionOperations.withoutTransaction());
+    }
+
+    private BallService(BallRepository ballRepository,
+                        MatchRepository matchRepository,
+                        MatchLifecycleService lifecycle,
+                        MatchCycleResolver cycleResolver,
+                        ApplicationEventPublisher eventPublisher,
+                        TransactionOperations writeTx) {
+        this.ballRepository = ballRepository;
+        this.matchRepository = matchRepository;
+        this.lifecycle = lifecycle;
+        this.cycleResolver = cycleResolver;
+        this.eventPublisher = eventPublisher;
+        this.writeTx = writeTx;
+    }
 
     /**
      * One transaction, under the match row lock: validate the match accepts deliveries, allocate seq,
      * save the ball in the active cycle, update innings totals and (if the innings or match ends) the match state.
-     * The ball event is published before any state event so clients see the last ball first.
+     * Events are published after the transaction commits and releases its JDBC connection back to HikariCP,
+     * with the ball event before any state event so clients see the last ball first.
      */
-    @Transactional
     public Ball recordBall(NewBall in) {
-        Match match = matchRepository.findByIdForUpdate(in.matchId())
-                .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + in.matchId()));
+        Recorded recorded = writeTx.execute(status -> {
+            Match match = matchRepository.findByIdForUpdate(in.matchId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Match not found: " + in.matchId()));
 
-        lifecycle.assertAcceptingDeliveries(match, in.innings());
+            lifecycle.assertAcceptingDeliveries(match, in.innings());
 
-        // Monotonic across cycles and resets: a seq a client may already have seen is never reused.
-        long issued = match.getSeqCounter() == null ? 0L : match.getSeqCounter();
-        long nextSeq = Math.max(issued, ballRepository.findMaxSeq(in.matchId())) + 1;
-        match.setSeqCounter(nextSeq);
+            // Monotonic across cycles and resets: a seq a client may already have seen is never reused.
+            long issued = match.getSeqCounter() == null ? 0L : match.getSeqCounter();
+            long nextSeq = Math.max(issued, ballRepository.findMaxSeq(in.matchId())) + 1;
+            match.setSeqCounter(nextSeq);
 
-        Ball ball = Ball.builder()
-                .matchId(in.matchId())
-                .matchCycleId(match.getActiveCycleId())
-                .seq(nextSeq)
-                .innings(in.innings())
-                .overNumber(in.overNumber())
-                .ballNumber(in.ballNumber())
-                .runs(in.runs())
-                .extras(in.extras())
-                .extraType(in.extraType())
-                .wicket(in.wicket())
-                .wicketType(in.wicketType())
-                .fielder(in.fielder())
-                .batsman(in.batsman())
-                .bowler(in.bowler())
-                .commentary(in.commentary())
-                .legalDelivery(in.legalDelivery())
-                .build();
+            Ball ball = Ball.builder()
+                    .matchId(in.matchId())
+                    .matchCycleId(match.getActiveCycleId())
+                    .seq(nextSeq)
+                    .innings(in.innings())
+                    .overNumber(in.overNumber())
+                    .ballNumber(in.ballNumber())
+                    .runs(in.runs())
+                    .extras(in.extras())
+                    .extraType(in.extraType())
+                    .wicket(in.wicket())
+                    .wicketType(in.wicketType())
+                    .fielder(in.fielder())
+                    .batsman(in.batsman())
+                    .bowler(in.bowler())
+                    .commentary(in.commentary())
+                    .legalDelivery(in.legalDelivery())
+                    .build();
 
-        Ball saved = ballRepository.saveAndFlush(ball);
-        eventPublisher.publishEvent(new BallRecordedEvent(saved));
-        lifecycle.afterDelivery(match, saved);
-        return saved;
+            Ball saved = ballRepository.saveAndFlush(ball);
+            Optional<MatchStateChangedEvent> stateEvent = lifecycle.afterDeliveryDeferringEvent(match, saved);
+            return new Recorded(saved, stateEvent == null ? Optional.empty() : stateEvent);
+        });
+
+        eventPublisher.publishEvent(new BallRecordedEvent(recorded.ball()));
+        recorded.stateEvent().ifPresent(eventPublisher::publishEvent);
+        return recorded.ball();
     }
 
     /** Replay: only balls of the ACTIVE cycle, so deliveries of an earlier match never reach a new one. */

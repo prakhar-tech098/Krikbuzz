@@ -166,8 +166,17 @@ public class MatchLifecycleService {
         }
     }
 
-    /** Called by BallService inside the ball's transaction, after the ball is saved. */
+    /** Updates innings totals after a delivery and publishes any resulting state event immediately. */
     public void afterDelivery(Match match, Ball ball) {
+        afterDeliveryDeferringEvent(match, ball).ifPresent(publisher::publishEvent);
+    }
+
+    /**
+     * Called by BallService inside the ball's transaction, after the ball is saved.
+     * Returns any resulting state event so BallService can publish BallRecordedEvent first
+     * and the state event second strictly after commit (once its DB connection is released).
+     */
+    public Optional<MatchStateChangedEvent> afterDeliveryDeferringEvent(Match match, Ball ball) {
         Innings innings = inningsRepository
                 .findByMatchCycleIdAndInningsNumber(match.getActiveCycleId(), ball.getInnings())
                 .orElseThrow(() -> new ResourceNotFoundException("Innings " + ball.getInnings() + " not found"));
@@ -180,7 +189,7 @@ public class MatchLifecycleService {
         if (Boolean.TRUE.equals(ball.getLegalDelivery())) {
             innings.setLegalBalls(innings.getLegalBalls() + 1);
         }
-        evaluateInnings(match, innings);
+        return evaluateInningsEvent(match, innings);
     }
 
     // ---------------------------------------------------------------- transitions
@@ -285,16 +294,20 @@ public class MatchLifecycleService {
     // ---------------------------------------------------------------- internals
 
     private void evaluateInnings(Match match, Innings innings) {
+        evaluateInningsEvent(match, innings).ifPresent(publisher::publishEvent);
+    }
+
+    private Optional<MatchStateChangedEvent> evaluateInningsEvent(Match match, Innings innings) {
         MatchFormat format = formatOf(match);
         List<Score> scores = scoresOf(match.getActiveCycleId());
         Score current = scores.stream()
                 .filter(s -> s.innings() == innings.getInningsNumber())
                 .findFirst().orElseThrow();
-        MatchRules.inningsEnd(format, scores, current)
-                .ifPresent(reason -> closeInnings(match, innings, format, reason));
+        return MatchRules.inningsEnd(format, scores, current)
+                .map(reason -> closeInningsEvent(match, innings, format, reason));
     }
 
-    private void closeInnings(Match match, Innings innings, MatchFormat format, EndReason reason) {
+    private MatchStateChangedEvent closeInningsEvent(Match match, Innings innings, MatchFormat format, EndReason reason) {
         innings.setCompleted(true);
         innings.setEndReason(reason.name());
         innings.setCompletedAt(LocalDateTime.now());
@@ -310,8 +323,7 @@ public class MatchLifecycleService {
             match.setPlayerOfTheMatch(playerOfTheMatch(match.getActiveCycleId(), done, outcome.get().winner()));
             finalizeCycle(match);
             log.info("Match {} completed: {}", match.getId(), outcome.get().text());
-            publish(match, "MATCH_COMPLETED");
-            return;
+            return stateEvent(match, "MATCH_COMPLETED");
         }
 
         transition(match, MatchStatus.INNINGS_BREAK);
@@ -319,7 +331,7 @@ public class MatchLifecycleService {
         match.setTarget(MatchRules.chaseTarget(format, done, next, done.size() + 1));
         syncCycle(match);
         log.info("Match {} innings {} ended ({}): innings break", match.getId(), innings.getInningsNumber(), reason);
-        publish(match, "INNINGS_BREAK");
+        return stateEvent(match, "INNINGS_BREAK");
     }
 
     // ----- cycles -----
@@ -521,8 +533,12 @@ public class MatchLifecycleService {
                 .build();
     }
 
+    private MatchStateChangedEvent stateEvent(Match match, String event) {
+        return new MatchStateChangedEvent(match.getId(), event, MatchStateChangedEvent.Snapshot.from(match));
+    }
+
     private void publish(Match match, String event) {
-        publisher.publishEvent(new MatchStateChangedEvent(match.getId(), event, MatchStateChangedEvent.Snapshot.from(match)));
+        publisher.publishEvent(stateEvent(match, event));
     }
 
     private static Score toScore(Innings i) {

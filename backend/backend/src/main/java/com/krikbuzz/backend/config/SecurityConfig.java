@@ -39,7 +39,7 @@ public class SecurityConfig {
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/api/health", "/api/auth/signup", "/api/auth/login", "/ws", "/error").permitAll()
+                        .requestMatchers("/api/health", "/api/health/ready", "/api/auth/signup", "/api/auth/login", "/ws", "/error").permitAll()
                         // Push notifications (public so guests can also enable wicket alerts)
                         .requestMatchers(HttpMethod.GET, "/api/push/vapid-public-key").permitAll()
                         .requestMatchers("/api/push/subscribe").permitAll()

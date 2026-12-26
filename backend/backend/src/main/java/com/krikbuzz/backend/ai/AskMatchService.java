@@ -141,6 +141,7 @@ public class AskMatchService {
                 .filter(response -> !response.safetyBlocked())
                 .map(response -> response.text().strip())
                 .filter(text -> !text.isBlank())
+                .filter(text -> AnswerGuard.isGrounded(text, json))
                 .orElseGet(() -> fallbackAnswer(intents, facts));
 
         return new AskResponse(answer);
