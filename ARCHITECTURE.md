@@ -406,49 +406,144 @@ Everything user-visible is read through the **active cycle id**, so the new matc
 
 ## 9. The ball pipeline (the critical path)
 
+The ball pipeline is the correctness boundary of Krikbuzz Live. A delivery is not considered live merely because the simulator generated it: it becomes authoritative only when `BallService` has validated it and committed the delivery, the innings aggregates, and any resulting lifecycle transition to PostgreSQL. Every downstream feature consumes that committed result.
+
+### End-to-end delivery sequence
+
 ```mermaid
 sequenceDiagram
-  participant S as Simulator
-  participant B as BallService (1 transaction)
-  participant D as PostgreSQL
-  participant H as Event listeners (after commit)
-  participant F as Fans
-  S->>B: recordBall(delivery)
-  B->>D: SELECT match FOR UPDATE (row lock)
-  B->>D: allocate seq = max(counter, max seq)+1, INSERT ball
-  B->>D: update innings totals; maybe end innings / match
-  B-->>H: COMMIT, then events
-  H->>F: ball frame (per-session ordered queue)
-  H->>H: score predictions (own transaction)
-  H->>H: AI commentary (own thread pool)
-  H->>H: wicket push (wicket-push pool, if wicket)
-  H->>F: commentary frame later
+  autonumber
+  participant SIM as BallSimulator
+  participant BS as BallService
+  participant DB as PostgreSQL
+  participant EVT as After-commit listeners
+  participant WS as WebSocket hub
+  participant FAN as Connected fans
+  participant PRED as Prediction scorer
+  participant AI as Commentary worker
+  participant PUSH as Wicket push worker
+
+  SIM->>BS: recordBall(matchId, delivery)
+  activate BS
+  BS->>DB: Begin transaction
+  BS->>DB: SELECT match FOR UPDATE
+  DB-->>BS: Locked match + active cycle
+  BS->>BS: Validate LIVE status and current innings
+  BS->>DB: Allocate next match-wide seq
+  BS->>DB: INSERT delivery
+  BS->>DB: Update innings totals and legal-ball count
+  BS->>BS: Evaluate innings / match end
+  opt Innings or match ended
+    BS->>DB: Persist lifecycle transition and result
+  end
+  BS->>DB: COMMIT
+  DB-->>BS: Commit successful
+  deactivate BS
+
+  Note over BS,EVT: Events are published only after the transaction commits
+  BS-->>EVT: BallRecordedEvent
+  EVT->>WS: Enqueue ball frame
+  WS-->>FAN: Ordered ball frame (seq)
+  EVT->>PRED: Schedule over scoring when eligible
+  EVT->>AI: Enqueue commentary generation
+  opt Delivery is a wicket
+    EVT->>PUSH: Enqueue wicket notification
+  end
+  opt AI commentary completes later
+    AI-->>DB: Persist commentary for this delivery
+    AI-->>WS: Publish commentary frame
+    WS-->>FAN: Commentary frame
+  end
 ```
+
+### Transaction: the authoritative write
+
+```mermaid
+flowchart TD
+  A(["recordBall(delivery)"]) --> TX["Begin database transaction"]
+  TX --> LOCK["Lock matches row<br/>SELECT ... FOR UPDATE"]
+  LOCK --> CHECK{"Match is LIVE<br/>and innings is current?"}
+  CHECK -- "No" --> REJECT["Reject with 409<br/>no delivery is written"]
+  CHECK -- "Yes" --> VALIDATE["Validate delivery against<br/>current match / innings rules"]
+  VALIDATE --> SEQ["Allocate next match-wide seq<br/>from seq_counter"]
+  SEQ --> INSERT["Insert immutable delivery row"]
+  INSERT --> TOTALS["Update innings aggregate<br/>runs, wickets, legal balls"]
+  TOTALS --> RULES["Evaluate end-of-innings<br/>and end-of-match rules"]
+  RULES --> TRANS{"Lifecycle transition needed?"}
+  TRANS -- "Yes" --> UPDATE["Persist innings break,<br/>next innings or final result"]
+  TRANS -- "No" --> COMMIT["Commit transaction"]
+  UPDATE --> COMMIT
+  COMMIT --> EVENT["Publish after-commit events"]
+  EVENT --> DONE(["Return committed delivery"])
+  INSERT -. "Any write / rule failure" .-> ROLLBACK["ROLLBACK"]
+  TOTALS -. "Any write / rule failure" .-> ROLLBACK
+  UPDATE -. "Any write / rule failure" .-> ROLLBACK
+  ROLLBACK --> FAIL(["No ball, totals, seq increment<br/>or broadcast is committed"])
+  classDef bad fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+  classDef good fill:#dcfce7,stroke:#166534,color:#14532d
+  class REJECT,ROLLBACK,FAIL bad
+  class COMMIT,EVENT,DONE good
+```
+
+The transaction performs these operations in order:
+
+1. **Serialize writers.** Lock the `matches` row for the public match. Ball recording, prediction creation, and lifecycle transitions use the same match-level serialization point.
+2. **Validate the target.** Confirm that the match is `LIVE`, the supplied cycle is the active cycle, and the delivery belongs to the current innings. Reject stale or out-of-order writes rather than attaching them to a new cycle.
+3. **Allocate the sequence.** Increment the match-wide `seq_counter` while holding the lock and assign that value to the delivery. The counter is not reset when a new match cycle starts.
+4. **Persist the delivery.** Insert the ball with its `match_id`, `match_cycle_id`, sequence, innings/over/ball position, delivery legality, runs, extras, wicket data and commentary fallback/source fields as applicable to the model.
+5. **Update the innings aggregate.** Apply batter/team runs, extras, wickets and legal-ball count. Only legal deliveries advance the over's legal-ball count; wides and no-balls do not.
+6. **Apply cricket rules.** Evaluate whether the innings has ended and, if so, persist the innings-break or next-innings transition. If the match is decided, persist the completed state, result and final scorecard for the cycle.
+7. **Commit once.** The delivery, sequence increment, innings totals and lifecycle changes either all commit or all roll back.
+
+### After commit: independent consumers
 
 ```mermaid
 flowchart TB
-  START(["recordBall"]) --> LOCK["Lock match row"]
-  LOCK --> GUARD{"Match LIVE and<br/>this innings current?"}
-  GUARD -- "no" --> REJECT["409, nothing stored"]
-  GUARD -- "yes" --> SEQ["Allocate seq, insert ball"]
-  SEQ --> TOT["Update innings totals"]
-  TOT --> END{"Innings or match over?"}
-  END -- "yes" --> STATE["Innings break or result,<br/>archive cycle"]
-  END -- "no" --> COMMIT
-  STATE --> COMMIT["COMMIT"]
-  COMMIT --> EVENTS["After-commit events:<br/>WebSocket, scoring, AI, push"]
-  TOT -. "any failure" .-> ROLLBACK["ROLLBACK: no row, no seq gap,<br/>no broadcast"]
-  STATE -. "any failure" .-> ROLLBACK
-  classDef bad fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
-  classDef good fill:#dcfce7,stroke:#166534,color:#14532d
-  class REJECT,ROLLBACK bad
-  class COMMIT,EVENTS good
+  COMMIT(["PostgreSQL transaction committed"]) --> EVENT["BallRecordedEvent"]
+  EVENT --> WS["WebSocket broadcaster<br/>enqueue only; do not wait for sockets"]
+  EVENT --> SCORE["Prediction scorer<br/>separate transaction when over completes"]
+  EVENT --> COMMENT["Commentary worker<br/>bounded executor + timeout"]
+  EVENT --> WICKET{"Wicket delivery?"}
+  WICKET -- "Yes" --> PUSH["Wicket push worker<br/>bounded executor"]
+  WICKET -- "No" --> END["No push work"]
+  WS --> FAN["Fans receive ball frame"]
+  COMMENT --> AIRES{"AI reply available?"}
+  AIRES -- "Yes" --> SAVE["Persist commentary once"]
+  AIRES -- "No / timeout / quota" --> FALLBACK["Use deterministic fallback"]
+  SAVE --> CFRAME["Publish commentary frame"]
+  FALLBACK --> CFRAME
+  CFRAME --> FAN2["Fans receive commentary later"]
 ```
 
-Why it is safe:
-- The **match row lock** serialises all writers (ball, prediction, lifecycle), so sequence numbers have no gaps or duplicates and a prediction can never be accepted after the first ball of its over.
-- Everything that must be atomic (ball + innings totals + state change) is one transaction; if any step fails, nothing is stored and nothing is broadcast (broadcast happens only after commit).
-- `seq_counter` only grows, so sequence numbers stay valid across match cycles and admin resets.
+- **WebSocket:** publish the committed ball promptly. The broadcaster enqueues the frame into each session's bounded, ordered queue; it does not wait for a slow client to finish writing.
+- **Predictions:** when the over completes (six legal balls) or the innings ends, score eligible pending predictions in a separate transaction. Scoring is idempotent: only rows still in `PENDING` are changed.
+- **AI commentary:** enqueue work on its bounded executor. The ball frame does not wait for Gemini. Persist the generated or deterministic fallback commentary and publish a separate commentary frame later.
+- **Wicket push:** only for a wicket delivery, enqueue the notification after commit on the dedicated bounded push pool. Push gateway latency or failure cannot delay the feed.
+- **Lifecycle events:** if the delivery ended an innings or match, publish the corresponding state event after commit. Match-cycle restart remains the responsibility of `MatchLifecycleService` and the simulator loop (§8 and §11).
+
+### Ordering and consistency guarantees
+
+| Guarantee | Mechanism |
+|---|---|
+| One authoritative order per match | Match-row lock and monotonically increasing `seq_counter` |
+| No partially applied delivery | Ball, innings totals and lifecycle transition share one transaction |
+| No fan sees rolled-back data | WebSocket and other side effects run after commit |
+| No sequence reuse across cycles | `seq_counter` belongs to `matches`, not `match_cycles` |
+| Correct overs | Legal-ball count is maintained separately from delivery count |
+| Slow consumers are isolated | Per-session bounded send queues; slow sessions are dropped and replay on reconnect |
+| Optional services cannot block scoring | Prediction, AI and push work run after commit, independently |
+| Commentary cannot change match facts | Scoreboard and statistics are derived from stored deliveries, never AI text |
+
+### Failure boundaries
+
+- **Before commit:** any validation, insert, aggregate-update or lifecycle failure rolls back the transaction. There is no committed ball and no after-commit broadcast.
+- **After commit:** the ball remains authoritative even if WebSocket delivery, Gemini, prediction scoring or push delivery fails. These are downstream effects and must not reverse the committed score.
+- **Disconnected fan:** the client reconnects with `since=<lastSeq>` and replays persisted deliveries for the active cycle; it drops duplicate sequence numbers (§10).
+- **AI unavailable:** the bounded worker uses deterministic commentary fallback. AI failure does not stop the simulator or delay the ball.
+- **Push unavailable:** log the delivery failure and continue; prune subscriptions only when the gateway reports an expired endpoint (`404`/`410`).
+- **Application restart:** reconstruct match and innings state from PostgreSQL. The simulator resumes from the persisted active cycle and lease (§11).
+
+The match-row lock is also what makes prediction locking deterministic: a prediction request and the first delivery of its over cannot pass one another. Whichever obtains the lock first determines whether the prediction is accepted; once the first ball is recorded, the over is closed to new predictions.
 
 ## 10. Real time and reconnect
 
