@@ -1,3 +1,11 @@
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(clients.claim());
+});
+
 self.addEventListener("push", (event) => {
   let data = {
     title: "WICKET!",
@@ -14,25 +22,36 @@ self.addEventListener("push", (event) => {
   }
 
   event.waitUntil(
-    self.registration.showNotification(data.title, {
-      body: data.body,
-      icon: "/favicon.svg",
-      badge: "/favicon.svg",
-      tag: `wicket-${data.matchId || "live"}-${data.seq || Date.now()}`,
-      renotify: true,
-      data: { url: data.url || "/" },
+    clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
+      const isAppVisible = windowClients.some(
+        (client) => client.visibilityState === "visible"
+      );
+
+      if (isAppVisible) {
+        return;
+      }
+
+      return self.registration.showNotification(data.title, {
+        body: data.body,
+        icon: "/favicon.svg",
+        badge: "/favicon.svg",
+        tag: `wicket-${data.matchId || "live"}-${data.seq || Date.now()}`,
+        renotify: true,
+        data: { url: data.url || "/" },
+      });
     })
   );
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || "/";
+  const rawUrl = event.notification.data?.url || "/";
+  const targetUrl = new URL(rawUrl, self.location.origin).href;
 
   event.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
       for (const client of windowClients) {
-        if (client.url.includes(targetUrl) && "focus" in client) {
+        if (client.url.startsWith(self.location.origin) && "focus" in client) {
           return client.focus();
         }
       }
